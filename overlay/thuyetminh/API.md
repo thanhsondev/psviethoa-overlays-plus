@@ -14,7 +14,7 @@ Coordinates use the 1920×1080 game frame.
 ## State
 `GET /api/tm/state` →
 ```json
-{"ok":true,"version":"1.0.0-beta.2","enabled":true,"debug_frames":true,
+{"ok":true,"version":"1.0.0-beta.3","enabled":true,"debug_frames":true,
  "play_mode":"both","stage":"ready","settings_saved":true,"editing":false,"title":"PPSA01234","profile":"PPSA01234",
  "capture":{"ok":true,"status":"..."},
  "ocr":{"ready":true,"status":"...","det_ms":21.0,"rec_ms":55.8},
@@ -57,17 +57,23 @@ Coordinates use the 1920×1080 game frame.
 - Closing the game frees the voice and translation models. The next game loads them
   again before its first line.
 - A line of four or more words is spoken once while it keeps coming back within
-  20 seconds. Shorter replies are always spoken.
+  20 seconds. Shorter replies are always spoken. Names, buttons and settings (one word,
+  all capitals or Title Case without a full stop) and every row of an open menu are
+  translated but not spoken.
 
 ## Changes (POST bodies are JSON; Content-Type may be text/plain)
 - `POST /api/tm/config` — partial update of
   `{"play_mode","ai_on","enabled","tts_enabled","sub_enabled","debug_frames","skip_speaker",
     "voice","voice_step","speed","volume","min_conf","stable_ms","hz","tr_mode","tr_style",
-    "extra_prompt","sub_cover","sub_show_src","sub_size","sub_bg","sub_y","sub_color"}`
+    "extra_prompt","sub_cover","sub_show_src","sub_size","sub_bg","sub_y","sub_color",
+    "sub_match","menu_tr"}`
   → `{"ok":true,"saved":true,"play_mode":"both"}`. Send only the fields that change;
   everything else keeps its value. `saved` is false when the change works now but
   could not be written to disk. `voice_step` (1 or -1) picks the next or previous
-  voice. `sub_bg` is the black background from 0 to 100 percent. `volume` is 0–300. Every voice is brought to one loudness
+  voice. `sub_match` shows the subtitle in the place, colours and size of the original;
+  `sub_cover`, `sub_bg`, `sub_size` and `sub_color` then have no effect. `menu_tr`
+  translates every text of the game's menus in its place (off by default).
+  `sub_bg` is the black background from 0 to 100 percent. `volume` is 0–300. Every voice is brought to one loudness
   first. Above 100 peaks are rounded off instead of clipping.
 - `GET /api/tm/saved` lists the saved machine translations →
   `{"ok":true,"active_id":"..","active_lines":25,"lines":65,"games":[{"id","name","lines"}]}`
@@ -99,8 +105,32 @@ region=<id>|<on>|<x>|<y>|<w>|<h>|<name>|<last text>
 notice=<seq>|<code>|<ready-made lines>|<saved lines>|<game>
 ...
 ```
+- `screen=<seq>` changes with the texts of `GET /api/tm/screen.txt`, one per line:
+  `item=<place>|<text>`. `<place>` says where and how the original was written, in pixels
+  of a 1920x1080 screen. Values marked * are in tenths of a pixel:
+  `<x>|<y>|<w>|<h>|<anchor*>|<base*>|<pitch*>|<rows>|<extra>|<width>|<room>|<align>|<size*>|<weight>|<rim*>|<text colour>|<background>`
+  - `x`, `y`, `w`, `h`: the patch that hides the original.
+  - `anchor`: left edge, middle or right edge of the text, for `align` 0, 1 or 2.
+  - `base`: base line of the first row. `pitch`: distance between rows. `rows`: rows of
+    the original. `extra`: further rows that fit below it.
+  - `width`: width of the original. `room`: widest text that touches no neighbour.
+  - `size`: font size that gives capitals of the measured height, or less where the
+    translation needs more room; the rows of one list share it. `weight`: 0 to 2, thin
+    to bold, one value for the whole game. `rim`: thickness of the outline, 0 for none.
+  - Colours are RRGGBB. `background` holds up to ten colours from left to right,
+    separated by commas. After a semicolon come those of the lower half, if it differs.
+
+  A text that cannot be measured, or whose translation would be too small to read, is
+  left out, and the game's own stays visible. A text
+  leaves the list as soon as the game changes it. The screen is only read while the
+  picture rests, and dialogue goes first. `state.screen` holds the number of texts and the last
+  search and reading time in ms.
+- `sub_look=<id>|<rows>|<place>` comes with `sub_match` and tells where the original of
+  the subtitle stands. Instead of a place: nothing while the original is not visible,
+  `?` when nobody has looked yet, `-` when it cannot be measured.
 - `notice` stays for 8 seconds. The overlay shows a card when `seq` changes. Codes:
-  `loading`, `ready`, `ready_vi`, `no_ai`, `no_ocr`.
+  `loading`, `ready`, `ready_vi`, `no_ai`, `no_ocr`, `ai_off` (the AI is off and the
+  game has no ready-made lines, so new lines stay as they are).
 - `GET /api/tm/menu` → the settings and the status for the TV menu, one `key=value`
   per line after `v1`. Readers skip keys they do not know.
 - `POST /api/tm/overlay/region` body `id|x|y|w|h` — move/resize one region
@@ -108,6 +138,11 @@ notice=<seq>|<code>|<ready-made lines>|<saved lines>|<game>
 - `POST /api/tm/overlay/add` body `x|y|w|h|name` — add a region.
 - `POST /api/tm/overlay/del` body `id`.
 - `POST /api/tm/overlay/edit` body `0|1` — editor closed/opened.
+
+A region is where reading starts. Lines that stick out of it are read whole, up to 170
+pixels above, 110 below and to the sides of the screen. For a game without its own
+profile the region moves to where the subtitles are; such a region is followed by
+`auto=1` in the profile until somebody moves it.
 
 Persistence: `/data/thuyetminh/config.ini` (global settings),
 `/data/thuyetminh/profiles/<TITLEID or default>.ini` (regions) and

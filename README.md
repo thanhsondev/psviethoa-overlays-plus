@@ -30,7 +30,8 @@ PS5 tự đọc phụ đề tiếng Anh trên màn hình, dịch sang tiếng Vi
 - **AI dịch ngay trên PS5.** Không tài khoản, không API key, không gửi dữ liệu ra ngoài. Rút dây mạng vẫn dịch được.
 - **Câu đã dịch được lưu lại.** Gặp lại câu cũ thì hiện ngay. Dịch sai thì xóa bằng một nút, AI sẽ dịch lại.
 - **14 game có sẵn 916.629 câu dịch**, được dùng trước AI.
-- **30 giọng đọc tiếng Việt**, âm lượng chỉnh tới 300%.
+- **30 giọng đọc tiếng Việt**, chia nhóm, nghe thử rồi chọn. Âm lượng chỉnh tới 300%.
+- **Dịch cả menu của game** ngay tại chỗ, theo màu và cỡ chữ của game. Tắt sẵn, bật khi cần.
 - **Phụ đề nền đen kịt**, câu vừa một dòng thì giữ một dòng, câu dài ngắt ở chỗ có dấu câu.
 - **Tiện ích kèm theo:** bảng FPS và nhiệt độ, làm mát theo ngưỡng CPU, cheat, chặn cập nhật firmware qua DNS.
 
@@ -43,7 +44,7 @@ Bạn cần một PS5 đã jailbreak, có `elfldr` (cổng 9021), `kstuff` và F
    | Gói | Dành cho |
    |---|---|
    | `…-Full.zip` | Cài lần đầu |
-   | `…-Update.zip` | Đã có bản beta 1. Gói này có thêm AI dịch, không kèm lại giọng đọc |
+   | `…-Update.zip` | Đang dùng beta 1 hoặc beta 2. Gói nhỏ hơn vì không kèm lại giọng đọc |
 
 2. **Chép** thư mục `thuyetminh` vào `/data/` của PS5 bằng FileZilla hoặc WinSCP. Chọn kiểu truyền **Binary**. Khi cập nhật, chọn ghi đè.
 
@@ -94,7 +95,7 @@ Bấm ← → để đổi, PS5 tự lưu và nhớ cho lần sau. Phía dưới
 
 Mở menu, chọn **Cài đặt bằng điện thoại** rồi quét mã QR. Điện thoại và PS5 phải chung mạng Wi-Fi. Trên điện thoại bạn có thêm:
 
-- nghe thử và chọn một trong 30 giọng đọc
+- nghe thử và chọn một trong 30 giọng đọc: chia theo nhóm, lọc nam nữ, tìm theo tên hoặc vùng miền
 - đổi màu chữ, cỡ chữ, độ đậm của nền và vị trí phụ đề
 - sửa từ AI hay dịch sai, ví dụ `kiếm=thanh gươm`
 - xem và xóa câu đã lưu của từng game hoặc tất cả
@@ -120,10 +121,12 @@ Mô hình là [OPUS-MT](https://huggingface.co/Helsinki-NLP/opus-mt-en-vi) của
 | Việc | Thời gian |
 |---|---|
 | AI dịch một câu | thường 230 ms, lâu nhất 411 ms |
-| Bắt đầu phát giọng đọc | thường 81 ms, lâu nhất 210 ms |
+| Bắt đầu phát giọng Trà Đá | thường 81 ms, lâu nhất 210 ms |
 | Nạp 629.280 câu của GTA VI | 1,6 giây |
 
 Phiên đo có 25 câu, 5 câu do AI dịch, 20 câu lấy từ bộ nhớ. Thời gian nhận dạng chữ chưa tính trong bảng.
+
+Giọng mặc định Hạt Dẻ (Piper) cần 0,3–1,5 giây để bắt đầu nói khi đang chơi. Muốn nhanh nhất, hãy chọn nhóm Trà Đá. Nhóm VieNeu nặng hơn, trễ 1–5 giây.
 
 **Giới hạn nên biết:** AI chỉ dịch từ tiếng Anh sang tiếng Việt. Đây là mô hình nhỏ, dịch từng câu riêng lẻ nên có lúc chọn sai nghĩa hoặc sai xưng hô. Game có câu dịch sẵn cho kết quả tốt hơn.
 
@@ -158,7 +161,7 @@ Danh sách nhận diện tự động có 224 game. Game ngoài danh sách vẫn
 | Máy | Firmware | Bản | Kết quả |
 |---|---|---|---|
 | PS5 Pro | 10.20 | beta 1 | Chạy được |
-| PS5 Fat/Slim | 10.20 | beta 2 | Chạy được, là máy dùng để đo các số ở trên |
+| PS5 Fat/Slim | 10.20 | beta 2, beta 3 | Chạy được, là máy dùng để đo các số ở trên |
 
 Mã nguồn có dữ liệu firmware tới 14.42 theo [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk), nhưng tôi chưa thử ngoài bản 10.20. Nếu bạn chạy trên firmware khác, hãy [báo kết quả](https://github.com/thanhsondev/psviethoa-overlays-plus/issues) giúp mọi người.
 
@@ -183,6 +186,18 @@ Chép lại thư mục `thuyetminh/models/mt` vào `/data/thuyetminh/models/`. N
 </details>
 
 <details>
+<summary><b>Báo thiếu tệp, "chép dở" hoặc "hai phần không cùng bản"</b></summary>
+
+Chép lại đúng những tệp được nêu tên trên TV, kiểu truyền Binary. Nếu hai phần không cùng bản, dùng `psvh_overlay.elf` và thư mục `thuyetminh` của cùng một bản phát hành.
+</details>
+
+<details>
+<summary><b>PS5 tắt đột ngột (kernel panic)</b></summary>
+
+Khởi động lại, jailbreak rồi nạp ELF như thường. Nếu sự cố xảy ra trong những phút đầu chạy bản mới, phần dịch sẽ ở trạng thái tắt và bạn bật lại trong menu. Hãy [báo lỗi](https://github.com/thanhsondev/psviethoa-overlays-plus/issues) kèm tệp `/data/PSVIETHOA/bao-loi.txt`, tên game, firmware và các payload đang dùng chung. Tệp này không chứa cài đặt hay khóa API.
+</details>
+
+<details>
 <summary><b>Báo "bản cũ còn trong máy và đã mất kết nối"</b></summary>
 
 Bản beta 1 có thể mất kết nối sau khi PS5 vào chế độ nghỉ. Khởi động lại PS5, jailbreak rồi gửi bản mới. Từ beta 2, phần mềm tự mở lại kết nối.
@@ -195,7 +210,7 @@ Mở menu, sang trang **Thuyết minh**, tăng **Âm lượng**. Mức tối đa
 </details>
 
 <details>
-<summary><b>Hội thoại nhanh, giọng đọc không kịp</b></summary>
+<summary><b>Giọng đọc ra trễ hoặc không kịp hội thoại</b></summary>
 
 Chọn giọng thuộc nhóm Trà Đá và đặt tốc độ 125% đến 150%.
 </details>
@@ -209,7 +224,7 @@ Chọn giọng thuộc nhóm Trà Đá và đặt tốc độ 125% đến 150%.
 <details>
 <summary><b>Gỡ thế nào?</b></summary>
 
-Mở trang trên điện thoại, vào **Hệ thống**, chọn gỡ khỏi SceShellUI, hoặc khởi động lại PS5. Muốn xóa hẳn dữ liệu thì xóa thư mục `/data/thuyetminh`.
+Mở trang trên điện thoại, vào **Hệ thống**, chọn gỡ khỏi SceShellUI, hoặc khởi động lại PS5. Muốn xóa hẳn dữ liệu thì xóa ba thư mục `/data/thuyetminh`, `/data/PSVIETHOA`, `/data/overlay` và tệp `/data/ps5_overlay.ini`. Lưu ý `/data/PSVIETHOA/cheat` có thể chứa tệp cheat của bạn.
 </details>
 
 ## Dành cho người phát triển

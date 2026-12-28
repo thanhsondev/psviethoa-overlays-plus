@@ -1,4 +1,4 @@
-PSVIETHOA OVERLAYS PLUS v1.0.0-beta.2
+PSVIETHOA OVERLAYS PLUS v1.0.0-beta.3
 Dịch và thuyết minh game sang tiếng Việt ngay trên PS5. Không cần mạng.
 =======================================================================
 
@@ -34,6 +34,7 @@ DÙNG TRONG GAME
 DÙNG ĐIỆN THOẠI (KHÔNG BẮT BUỘC)
   Mở menu > Cài đặt bằng điện thoại > quét mã QR. Điện thoại và PS5 phải chung
   mạng Wi-Fi. Có thể nghe thử 30 giọng, đổi màu chữ, thêm câu dịch của bạn.
+  Chọn giọng: tab Thuyết minh, bấm tam giác để nghe, bấm vào thẻ để dùng.
 
 CÂU ĐÃ LƯU
   Câu AI đã dịch được lưu lại để lần sau hiện ngay. Nếu thấy dịch sai:
@@ -45,11 +46,18 @@ KHI GẶP LỖI
       Menu > Khung đọc chữ, kéo khung ôm sát dòng phụ đề của game.
   "Tệp AI thiếu hoặc hỏng"
       Chép lại thư mục thuyetminh/models/mt, kiểu truyền Binary.
+  "Chưa đủ dữ liệu" hoặc "vài tệp chưa chép đủ"
+      Chép lại đúng những tệp được nêu tên trên TV, kiểu truyền Binary.
+  "Hai phần không cùng bản"
+      Chép lại thư mục thuyetminh và gửi psvh_overlay.elf của cùng một bản.
+  PS5 tắt đột ngột
+      Khởi động lại, jailbreak rồi nạp ELF. Phần dịch sẽ tắt, bật lại trong menu.
+      Khi báo lỗi, gửi kèm tệp /data/PSVIETHOA/bao-loi.txt, tên game và firmware.
   "Bản cũ còn trong máy và đã mất kết nối"
       Khởi động lại PS5, jailbreak rồi gửi lại psvh_overlay.elf.
   Tiếng game át giọng đọc
       Menu > Giọng đọc > Âm lượng, tối đa 300%.
-  Hội thoại nhanh, đọc không kịp
+  Giọng ra trễ hoặc đọc không kịp hội thoại
       Chọn giọng nhóm Trà Đá, tốc độ 125% đến 150%.
 
 GIỚI HẠN
