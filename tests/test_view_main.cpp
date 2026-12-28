@@ -10,6 +10,37 @@
 #include <cstdio>
 #include <string>
 
+/* Texts in the place of the game's own. */
+static void test_stand() {
+  using namespace tm_view;
+  assert(base_letter(0x1EAD) == 'a' && base_letter(0x1EA4) == 'A' && base_letter(0x111) == 'd' && base_letter(0x1B0) == 'u');
+  assert(base_letter(0xE0) == 'a' && base_letter(0xDD) == 'Y' && base_letter('m') == 'm');
+  const char* label = "Trò chơi mới";
+  const float w = word_width(label, label + strlen(label), false) * 30;
+  Stand a = stand_text(label, 30, 1, 400, 40, 120, w + 20, 0, false, false, false);
+  assert(a.fit.lines.count == 1 && a.px == 30 && a.first == 400);           // fits: same size, same base line
+  a = stand_text(label, 30, 1, 400, 40, 120, w * .92f, 0, false, false, false);
+  assert(a.fit.lines.count == 1 && a.px < 30 && a.px >= 26 && a.first < 400 && a.first > 397);
+  a = stand_text(label, 30, 1, 400, 40, 120, w * .6f, 1, false, false, false);
+  assert(a.fit.lines.count == 2 && a.px >= 25);                             // room below: a second line
+  const char* text = "Lên chuyến phà cũ ra đảo và tìm người gác hải đăng trước khi nước dâng ngập con đường trở về làng.";
+  a = stand_text(text, 28, 3, 700, 46, 500, 620, 1, false, false, false);
+  assert(a.fit.lines.count == 3 && a.fit.pitch == 46 && a.first == 700 && a.fit.width <= 541);
+  a = stand_text(text, 28, 1, 900, 40, 700, 800, 1, true, true, true);
+  assert(a.fit.lines.count == 2 && a.first + a.fit.pitch == 900);           // a subtitle grows upwards
+  /* All subtitles of a scene have one size, however long they are. */
+  for (const char* line : {"Nhốt con vào ngực.", text, "Hoàng đế Emhyr đã hành quân vào lãnh thổ của chúng ta... bao vây mọi pháo đài từ đây tới Ngọn "
+                           "Núi Xanh. Bị nguyền rủa và đói khát, hắn cắn và cắn."})
+    for (int rows : {1, 2}) assert(stand_text(line, 31, rows, 871, 40, 700, 1500, 1, true, true, true).px == 31);
+  for (float room = 60; room < 900; room += 37) {
+    a = stand_text(text, 32, 1, 900, 40, 50, room, 1, true, true, true);
+    int bytes = 0;
+    for (int i = 0; i < a.fit.lines.count; ++i) bytes += a.fit.lines.part[i].bytes;
+    assert(a.fit.lines.count >= 1 && bytes + a.fit.lines.count - 1 == (int)strlen(text));   // no word is lost
+  }
+  std::puts("PASS translations keep the base line, shrink a little, then use another line");
+}
+
 int main() {
   using namespace tm_view;
   static_assert(welcome_seconds == 5);
@@ -242,4 +273,5 @@ int main() {
   const int width = qr.SIZE * module_px + quiet_px * 2;
   assert(width < card_width && 82 + width + 72 < card_height);
   std::puts("PASS QR encoding and geometry");
+  test_stand();
 }

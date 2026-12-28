@@ -62,12 +62,19 @@ static void test_files() {
 
   // A file of an older version: junk goes, good lines stay, the head is new.
   write(path, "Good morning.\tChào buổi sáng.\r\nTOR\tTOR\nbroken line\n"
-              "Good morning\tXin chào buổi sáng.\nWhere is she?\tCô ấy đâu?\n");
-  assert(s.load_clean(path) == 2 && s.size() == 2);
+              "Good morning\tXin chào buổi sáng.\nWhere is she?\tCô ấy đâu?\n"
+              "Hold on. I hear something.\tTôi nghe thấy gì đó.\n");   // lost its first sentence
+  assert(s.load_clean(path) == 3 && s.size() == 2);
   assert(*s.find("Good morning!") == "Xin chào buổi sáng.");
   const std::string clean = read(path);
   assert(clean.rfind(std::string(tm_saved::file_head) + "\n", 0) == 0);
   assert(clean.find("TOR") == std::string::npos && clean.find("broken") == std::string::npos);
+
+  // Of this version: such a line is whole and stays.
+  write(path, clean + "Hold on. I hear something.\tChờ chút. Tôi nghe thấy gì đó.\n");
+  assert(s.load_clean(path) == 0 && s.size() == 3);
+  write(path, clean);
+  assert(s.load_clean(path) == 0 && s.size() == 2);
 
   // New lines are added at the end; a clean file is not rewritten.
   assert(tm_saved::append(path, "Follow\tme.", "Đi theo tôi."));

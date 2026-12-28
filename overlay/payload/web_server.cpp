@@ -678,9 +678,12 @@ body {
 }
 .tm-vcard:hover { border-color: var(--border-strong); background: var(--bg-raised); }
 .tm-vcard.on { border-color: rgba(255, 144, 189, 0.55); background: var(--bg-raised); }
-.tm-vcard-info { min-width: 0; }
+.tm-vcard-info {
+  flex: 1; min-width: 0; padding: 0; border: 0; background: none; color: inherit;
+  font: inherit; text-align: left; cursor: pointer;
+}
 .tm-vcard-name { font-weight: 500; font-size: 14px; color: var(--text-main); }
-.tm-vcard-desc { font-size: 12px; color: var(--text-dim); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tm-vcard-desc { font-size: 12px; color: var(--text-dim); margin-top: 2px; line-height: 1.4; }
 .tm-vplay {
   flex: 0 0 auto; width: 32px; height: 32px; border-radius: 6px;
   border: 1px solid var(--border-color); background: var(--bg-card); color: var(--text-sec);
@@ -1075,7 +1078,7 @@ body {padding: 0 22px env(safe-area-inset-bottom); font-size:15px;}
 .hc-input,.hc-btn,.tm-pill,.tm-mtab,.tm-vcard,.segment-btn {border-radius:10px;max-width:100%;}
 .tm-sw {padding:9px 0;}
 .tm-sw>span {font-size:14px;}
-.tm-vgrid {grid-template-columns:repeat(auto-fill,minmax(min(100%,250px),1fr));}
+.tm-vgrid {grid-template-columns:repeat(auto-fill,minmax(min(100%,200px),1fr));}
 .tm-tools {display:flex;gap:6px;max-width:100%;}
 .tm-stage,.preview-container {border-radius:13px;}
 .preview-container {background:#19182d url("data:image/webp;base64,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") center/cover;}
@@ -1085,10 +1088,9 @@ body {padding: 0 22px env(safe-area-inset-bottom); font-size:15px;}
 .fan-live div {border:0;border-radius:12px;}
 .fan-live small,.cheat-note {font-size:13px;line-height:1.5;}
 .tm-voice-studio {background:var(--bg-card);}
-.quick-voice {display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:10px;}
-.quick-voice>label {padding-right:10px;}
-.quick-voice select {min-height:44px;color:var(--accent-blue);}
-#tmSpeakText {width:100%;margin:12px 0 18px;}
+.voice-try {display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:8px;margin:12px 0 22px;}
+#tmVoiceNow {color:var(--accent);font-weight:600;}
+#tmVoiceSearch {flex:0 1 280px;}
 .voice-levels {display:grid;grid-template-columns:minmax(0,2fr) minmax(180px,1fr);gap:22px;}
 #tmSpeedPills {margin-top:8px;gap:5px;}
 #tmSpeedPills button {font-variant-numeric:tabular-nums;}
@@ -1126,8 +1128,9 @@ button, input, select, textarea, [id] {scroll-margin-top:100px;}
   .card {border-radius:15px;padding:15px;}
   .card-header {margin-bottom:12px;gap:8px;}
   .card-title {font-size:17px;}
-  .quick-voice {grid-template-columns:1fr auto;gap:8px;}
-  .quick-voice label,.quick-voice select {grid-column:1/-1;}
+  .voice-try {grid-template-columns:1fr auto;}
+  #tmSpeakText {grid-column:1/-1;}
+  #tmVoiceSearch {flex:1 1 100%;}
   .voice-levels {grid-template-columns:minmax(0,1fr);gap:14px;}
   .tm-preset-grid {gap:7px;}
   .tm-preset-card {padding:11px 12px;min-height:46px;}
@@ -1605,12 +1608,27 @@ button, input, select, textarea, [id] {scroll-margin-top:100px;}
     </div>
   </div>
 
+  <!-- Chữ trong menu game -->
+  <div class="card">
+    <div class="tm-switches">
+      <div class="tm-sw">
+        <span>Dịch cả chữ trong menu của game</span>
+        <label class="switch"><input type="checkbox" id="tmMenuTr"><span class="slider"></span></label>
+      </div>
+    </div>
+    <div class="cheat-note" style="margin-top:10px;">Menu, đồ đạc và nhiệm vụ hiện tiếng Việt ngay tại chỗ, theo màu của game. Lần đầu mở mỗi trang cần chờ vài giây, các lần sau hiện nhanh hơn. Tắt nếu bạn thấy game chậm đi.</div>
+  </div>
+
   <!-- 4. Phụ đề Tiếng Việt trên màn hình TV -->
   <div class="card">
     <div class="card-header">
       <div class="card-title">Phụ đề tiếng Việt trên màn hình TV</div>
     </div>
     <div class="tm-switches">
+      <div class="tm-sw">
+        <span>Giống chữ của game: thay đúng chỗ câu gốc, cùng màu và cỡ chữ</span>
+        <label class="switch"><input type="checkbox" id="tmSubMatch"><span class="slider"></span></label>
+      </div>
       <div class="tm-sw">
         <span>Đặt đè lên chữ gốc của game (tắt: đặt ở cuối màn hình)</span>
         <label class="switch"><input type="checkbox" id="tmSubCover"><span class="slider"></span></label>
@@ -1685,13 +1703,34 @@ button, input, select, textarea, [id] {scroll-margin-top:100px;}
   </div>
 
   <section class="card tm-voice-studio" aria-labelledby="tmVoiceLabel">
-    <div class="quick-voice">
-      <label class="card-title" id="tmVoiceLabel" for="tmVoice">Giọng đọc</label>
-      <select class="hc-input tm-select" id="tmVoice" disabled></select>
+    <div class="card-header">
+      <div>
+        <div class="card-title" id="tmVoiceLabel">Giọng đọc AI tiếng Việt</div>
+        <div class="cheat-note"><span>Đang dùng:</span> <b id="tmVoiceNow">–</b></div>
+      </div>
+      <span class="form-val" id="tmVoiceCount" style="margin-left:auto;"></span>
+    </div>
+    <div class="tm-mtabs" id="tmModelTabs">
+      <button type="button" class="tm-mtab" data-m="all">Tất cả</button>
+      <button type="button" class="tm-mtab" data-m="kokoro">Kokoro 24kHz</button>
+      <button type="button" class="tm-mtab" data-m="trada">Trà Đá 24kHz</button>
+      <button type="button" class="tm-mtab" data-m="piper">Piper VITS</button>
+      <button type="button" class="tm-mtab" data-m="vieneu">VieNeu Stream</button>
+    </div>
+    <div class="tm-vbar">
+      <div class="tm-pills" id="tmVoiceFilter">
+        <button type="button" class="tm-pill on" data-g="all">Tất cả</button>
+        <button type="button" class="tm-pill" data-g="male">Nam</button>
+        <button type="button" class="tm-pill" data-g="female">Nữ</button>
+      </div>
+      <input type="text" class="hc-input" id="tmVoiceSearch" aria-label="Tìm giọng đọc" placeholder="Tìm tên, vùng miền, phong cách…">
+    </div>
+    <div class="tm-vgrid" id="tmVoiceGrid"></div>
+    <div class="voice-try">
+      <input type="text" class="hc-input" id="tmSpeakText" maxlength="300" aria-label="Đọc thử giọng" value="Xin chào, đây là giọng đọc thuyết minh trực tiếp trên PlayStation 5.">
       <button type="button" class="hc-btn primary" id="tmSpeakTest">Nghe thử</button>
       <button type="button" class="hc-btn" id="tmStop">Dừng</button>
     </div>
-    <input type="text" class="hc-input" id="tmSpeakText" maxlength="300" aria-label="Đọc thử giọng" value="Xin chào, đây là giọng đọc thuyết minh trực tiếp trên PlayStation 5.">
     <div class="voice-levels">
       <div class="form-group">
         <div class="form-label">
@@ -1777,31 +1816,7 @@ button, input, select, textarea, [id] {scroll-margin-top:100px;}
     </div>
   </div>
 
-  <!-- 4. Danh sách 30 Giọng đọc AI -->
-  <div class="card">
-    <div class="card-header">
-      <div class="card-title">Giọng đọc AI tiếng Việt</div>
-      <span class="form-val" id="tmVoiceCount" style="margin-left:auto;">0 giọng</span>
-    </div>
-    <div class="tm-mtabs" id="tmModelTabs">
-      <button type="button" class="tm-mtab on" data-m="all">Tất cả</button>
-      <button type="button" class="tm-mtab" data-m="kokoro">Kokoro 24kHz</button>
-      <button type="button" class="tm-mtab" data-m="trada">Trà Đá 24kHz</button>
-      <button type="button" class="tm-mtab" data-m="piper">Piper VITS</button>
-      <button type="button" class="tm-mtab" data-m="vieneu">VieNeu Stream</button>
-    </div>
-    <div class="tm-vbar">
-      <div class="tm-pills" id="tmVoiceFilter">
-        <button type="button" class="tm-pill on" data-g="all">Tất cả</button>
-        <button type="button" class="tm-pill" data-g="male">Nam</button>
-        <button type="button" class="tm-pill" data-g="female">Nữ</button>
-      </div>
-      <input type="text" class="hc-input" id="tmVoiceSearch" placeholder="Tìm tên, vùng miền, phong cách…" style="max-width:280px;">
-    </div>
-    <div class="tm-vgrid" id="tmVoiceGrid"></div>
-  </div>
-
-  <!-- 5. Tình trạng hệ thống & Nhật ký -->
+  <!-- 4. Tình trạng hệ thống & Nhật ký -->
   <div class="card">
     <div class="card-header">
       <div class="card-title">Tình trạng hệ thống &amp; nhật ký</div>
@@ -1976,6 +1991,9 @@ const EN = {
   'Dịch và đọc đang tắt, bộ nhớ trả hết cho game.': 'Translation and voice are off. The game gets all the memory.',
   'Chưa liên lạc được với PSVietHoa. Nạp lại tệp ELF trên PS5.': 'PSVietHoa does not answer. Load the ELF file on the PS5 again.',
   'Đang tắt. Chọn một chế độ để bật.': 'Off. Choose a mode to switch on.',
+  'Chưa chép đủ tệp vào /data/thuyetminh: {f}': 'Files missing or cut off in /data/thuyetminh: {f}',
+  'Lần trước PS5 tắt đột ngột nên phần dịch đang tắt. Chọn một chế độ để bật lại.':
+    'The PS5 went down during the last run, so translation is off. Choose a mode to switch it on.',
   'Đang khởi động, chờ vài giây…': 'Starting, a few seconds…',
   'Đang cài dữ liệu dịch mới, không cần mạng…': 'Installing new translation data, no network needed…',
   'Thiếu tệp đọc chữ. Chép lại thư mục models/ocr.': 'Text reader missing. Copy models/ocr again.',
@@ -2242,10 +2260,17 @@ const EN = {
   'Độ tin cậy tối thiểu': 'Minimum confidence',
   'Chờ chữ đứng yên (ms)': 'Wait for the text to settle (ms)',
   'Đọc thử giọng': 'Test voice',
+  'Giọng đọc AI tiếng Việt': 'Vietnamese AI voices',
+  'Đang dùng:': 'In use:',
+  'Nam': 'Male',
+  'Nữ': 'Female',
+  'giọng': 'voices',
+  'Nghe thử': 'Listen',
+  'Tìm giọng đọc': 'Find a voice',
+  'Không có giọng nào khớp bộ lọc hoặc dịch vụ Thuyết minh đang tắt.': 'No voice matches, or the narration is off.',
   'Tình trạng và nhật ký': 'Status and log',
   'Xoá nhật ký': 'Clear log',
   'Chữ đã đọc gần đây': 'Recently read text',
-  'Chưa có giọng': 'No voice yet',
   'Đọc thử': 'Test read',
   'Xoá vùng': 'Delete region',
   'Vùng': 'Region',
@@ -4286,14 +4311,28 @@ function tmVoiceMatchesModel(v, mf) {
   return true;
 }
 
+function tmVoiceTitle(v) { return (v.name || v.id).split(' — ')[0]; }
+
+/* Marks the voice in use. The cards stay, so the focus stays on the pressed one. */
+function tmMarkVoice() {
+  const now = (tm.voices || []).find(v => v.id === tm.voice);
+  tmEl('tmVoiceNow').textContent = now ? tmVoiceTitle(now) : '–';
+  tmEl('tmVoiceGrid').querySelectorAll('[data-vid]').forEach(c => {
+    const on = c.dataset.vid === tm.voice;
+    c.classList.toggle('on', on);
+    c.querySelector('.tm-vcard-info').setAttribute('aria-pressed', on);
+  });
+}
+
 function tmRenderVoices() {
   const grid = tmEl('tmVoiceGrid');
   if (!grid) return;
   const voices = tm.voices || [];
-  const cur = tmEl('tmVoice').value || (voices[0] ? voices[0].id : '');
-  const mf = tm.modelFilter || 'all';
   const gf = tm.voiceFilter || 'all';
-  const q = (tmEl('tmVoiceSearch') ? tmEl('tmVoiceSearch').value : '').trim().toLowerCase();
+  const q = tmEl('tmVoiceSearch').value.trim().toLowerCase();
+  /* Until a group is chosen: the one of the voice in use, or all while searching. */
+  const mf = tm.modelFilter || (!q && ['kokoro', 'trada', 'piper', 'vieneu'].find(m =>
+    voices.some(v => v.id === tm.voice && tmVoiceMatchesModel(v, m)))) || 'all';
 
   /* Update counts on model tabs */
   const mt = tmEl('tmModelTabs');
@@ -4302,7 +4341,7 @@ function tmRenderVoices() {
     mt.querySelectorAll('[data-m]').forEach(b => {
       const k = b.dataset.m;
       const n = voices.filter(v => tmVoiceMatchesModel(v, k)).length;
-      b.textContent = (lbls[k] || k) + ' (' + n + ')';
+      b.textContent = t(lbls[k] || k) + ' (' + n + ')';
       b.classList.toggle('on', k === mf);
     });
   }
@@ -4323,23 +4362,24 @@ function tmRenderVoices() {
     return;
   }
   grid.innerHTML = list.map(v => {
-    const on = v.id === cur ? ' on' : '';
-    const title = (v.name && v.name.includes(' — ')) ? v.name.split(' — ')[0] : (v.name || v.id);
-    return `<div class="tm-vcard${on}" data-vid="${tmEsc(v.id)}">` +
-      `<div class="tm-vcard-info"><div class="tm-vcard-name">${tmEsc(title)}</div>` +
-      `<div class="tm-vcard-desc">${tmEsc(v.desc || v.name || '')}</div></div>` +
-      `<button type="button" class="tm-vplay" data-vplay="${tmEsc(v.id)}" title="Nghe thử" aria-label="Nghe thử"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg></button></div>`;
+    const title = tmVoiceTitle(v), listen = t('Nghe thử');
+    return `<div class="tm-vcard" data-vid="${tmEsc(v.id)}">` +
+      `<button type="button" class="tm-vcard-info"><div class="tm-vcard-name">${tmEsc(title)}</div>` +
+      `<div class="tm-vcard-desc">${tmEsc(v.desc || v.name || '')}</div></button>` +
+      `<button type="button" class="tm-vplay" data-vplay="${tmEsc(v.id)}" title="${listen}" aria-label="${listen}: ${tmEsc(title)}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg></button></div>`;
   }).join('');
+  tmMarkVoice();
 }
 
 /* Which setting each control changes, and how to read it. */
 const TM_FIELDS = {
   tmDebug: ['debug_frames', e => e.checked],
   tmSkipSpeaker: ['skip_speaker', e => e.checked],
+  tmMenuTr: ['menu_tr', e => e.checked],
+  tmSubMatch: ['sub_match', e => e.checked],
   tmSubCover: ['sub_cover', e => e.checked],
   tmSubShowSrc: ['sub_show_src', e => e.checked],
   tmAi: ['ai_on', e => e.checked],
-  tmVoice: ['voice', e => e.value],
   tmSpeed: ['speed', e => +e.value],
   tmVolume: ['volume', e => Math.round(+e.value)],
   tmConf: ['min_conf', e => +e.value],
@@ -4405,6 +4445,10 @@ function tmStageText() {
   if (tm.switching) return t(tm.switching);
   if (svc && svc.reachable === false && !tm.alive)
     return t('Chưa liên lạc được với PSVietHoa. Nạp lại tệp ELF trên PS5.');
+  if (mode === 'off' && svc && svc.crashed)
+    return t('Lần trước PS5 tắt đột ngột nên phần dịch đang tắt. Chọn một chế độ để bật lại.');
+  if (svc && svc.ok === false && (svc.missing || []).length && !tm.alive)
+    return t('Chưa chép đủ tệp vào /data/thuyetminh: {f}').replace('{f}', svc.missing.map(m => m.file).join(', '));
   if (mode === 'off') return t('Đang tắt. Chọn một chế độ để bật.');
   if (!tm.alive || !s) return t('Đang khởi động, chờ vài giây…');
   const tr = s.translate || {};
@@ -4611,15 +4655,11 @@ function tmPaintCfg(s) {
   const st = s.settings || {};
   const tr = s.translate || {};
   const voices = s.voices || [];
-  const sel = tmEl('tmVoice');
   const vkey = JSON.stringify(voices);
   if (vkey !== tm.voicesKey) {
     tm.voicesKey = vkey;
     tm.voices = voices;
-    sel.innerHTML = voices.length
-      ? voices.map(v => `<option value="${tmEsc(v.id)}">${tmEsc(v.name || v.id)}</option>`).join('')
-      : `<option value="">${t('Chưa có giọng')}</option>`;
-    sel.disabled = !voices.length;
+    if (!tm.voice) tm.voice = st.voice || '';
     tmRenderVoices();
   }
 
@@ -4674,6 +4714,8 @@ function tmPaintCfg(s) {
   tmEl('tmDebug').checked = !!s.debug_frames;
   if (tmEl('tmSkipSpeaker') && st.skip_speaker != null) tmEl('tmSkipSpeaker').checked = !!st.skip_speaker;
   if (tmEl('tmAi') && tr.ai_on != null) tmEl('tmAi').checked = !!tr.ai_on;
+  if (tmEl('tmMenuTr') && st.menu_tr != null) tmEl('tmMenuTr').checked = !!st.menu_tr;
+  if (tmEl('tmSubMatch') && st.sub_match != null) tmEl('tmSubMatch').checked = !!st.sub_match;
   if (tmEl('tmSubCover') && st.sub_cover != null) tmEl('tmSubCover').checked = !!st.sub_cover;
   if (tmEl('tmSubShowSrc') && st.sub_show_src != null) tmEl('tmSubShowSrc').checked = !!st.sub_show_src;
   if (tmEl('tmSubSize') && st.sub_size != null) tmEl('tmSubSize').value = st.sub_size;
@@ -4692,7 +4734,7 @@ function tmPaintCfg(s) {
 
   if (voices.length) {
     const want = st.voice || voices[0].id;
-    if (sel.value !== want) { sel.value = want; tmRenderVoices(); }
+    if (tm.voice !== want) { tm.voice = want; tmRenderVoices(); }
   }
   if (st.speed != null) tmEl('tmSpeed').value = st.speed;
   if (st.volume != null) tmEl('tmVolume').value = st.volume;
@@ -4704,7 +4746,6 @@ function tmPaintCfg(s) {
 
 (function initTmCfg() {
   if (!tmEl('tmDebug')) return;
-  tmEl('tmVoice').addEventListener('change', tmRenderVoices);
   Object.keys(TM_FIELDS).forEach(id => {
     const el = tmEl(id);
     if (!el) return;
@@ -4899,7 +4940,7 @@ function tmPaintCfg(s) {
     const text = tmEl('tmSpeakText').value.trim();
     if (!text) return;
     try {
-      const payload = { text, voice: voiceOverride || tmEl('tmVoice').value,
+      const payload = { text, voice: voiceOverride || tm.voice || '',
                         speed: +tmEl('tmSpeed').value, volume: +tmEl('tmVolume').value };
       const d = await tmPost('/api/tm/speak', payload);
       if (!d.ok) throw new Error(d.msg || '');
@@ -4938,15 +4979,14 @@ function tmPaintCfg(s) {
       tmRenderVoices();
     });
   }
-  if (tmEl('tmVoiceSearch')) tmEl('tmVoiceSearch').addEventListener('input', tmRenderVoices);
+  tmEl('tmVoiceSearch').addEventListener('input', tmRenderVoices);
   if (tmEl('tmVoiceGrid')) {
     tmEl('tmVoiceGrid').addEventListener('click', e => {
       const pbtn = e.target.closest('[data-vplay]');
       if (pbtn) { e.stopPropagation(); doSpeak(pbtn.dataset.vplay); return; }
       const card = e.target.closest('[data-vid]');
       if (!card) return;
-      tmEl('tmVoice').value = card.dataset.vid;
-      tmRenderVoices();
+      if (tm.alive) { tm.voice = card.dataset.vid; tmMarkVoice(); }
       tmSet({ voice: card.dataset.vid });
     });
   }

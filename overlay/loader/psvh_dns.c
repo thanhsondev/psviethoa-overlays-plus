@@ -1454,14 +1454,17 @@ open_upstream_socket_raw(const upstream_t *upstream) {
 static int
 open_upstream_socket(const upstream_t *upstream) {
   pid_t pid = getpid();
-  uint64_t old_authid = kernel_get_ucred_authid(pid);
+  uint64_t old_authid;
   int fd;
 
+  psvh_kernel_lock();
+  old_authid = kernel_get_ucred_authid(pid);
   (void)kernel_set_ucred_authid(pid, PRIVILEGED_AUTHID);
   fd = open_upstream_socket_raw(upstream);
   if(old_authid) {
     (void)kernel_set_ucred_authid(pid, old_authid);
   }
+  psvh_kernel_unlock();
   return fd;
 }
 
@@ -1612,9 +1615,11 @@ static char psvh_dns_last_error[128];
 static int
 open_server_listener(const app_config_t *cfg, server_listener_t *listener) {
   pid_t pid = getpid();
-  uint64_t old_authid = kernel_get_ucred_authid(pid);
+  uint64_t old_authid;
   int rc;
 
+  psvh_kernel_lock();
+  old_authid = kernel_get_ucred_authid(pid);
   (void)kernel_set_ucred_authid(pid, PRIVILEGED_AUTHID);
   rc = open_server_listener_raw(cfg, listener);
   if(rc != 0) {
@@ -1629,6 +1634,7 @@ open_server_listener(const app_config_t *cfg, server_listener_t *listener) {
   if(old_authid) {
     (void)kernel_set_ucred_authid(pid, old_authid);
   }
+  psvh_kernel_unlock();
   return rc;
 }
 

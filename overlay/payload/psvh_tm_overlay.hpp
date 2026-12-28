@@ -11,7 +11,7 @@
 #include "mono_runtime.hpp"
 
 struct PsvhTmRoots {
-    void* slot[64];
+    void* slot[204];
 };
 void psvh_tm_overlay_bind_roots(PsvhTmRoots* roots);
 

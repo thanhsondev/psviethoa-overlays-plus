@@ -198,11 +198,11 @@ static unsigned long get_proc_cr3_cached(pid_t pid) {
     if (!proc) return 0;
     unsigned long vmspace = (unsigned long)kernel_getlong(proc + KERNEL_OFFSET_PROC_P_VMSPACE);
     unsigned long pmap_off = (unsigned long)KERNEL_OFFSET_VMSPACE_VM_PMAP;
-    if (!vmspace || !pmap_off) return 0;
+    if (!psvh_kptr_ok(vmspace, 8) || !pmap_off) return 0;
     unsigned long data[2] = {0, 0};
     if (kernel_copyout((intptr_t)(vmspace + pmap_off + PMAP_OFF_PM_PML4), data, sizeof data))
         return 0;
-    if (!data[0] || !data[1]) return 0;
+    if (!psvh_kptr_ok(data[0], 4096) || (data[1] & 0xffful) || !psvh_phys_ok(data[1], 4096)) return 0;
     s_dmap_base = data[0] - data[1];
     s_cached_cr3 = data[1];
     s_cached_cr3_pid = pid;
@@ -213,6 +213,7 @@ static unsigned long virt2phys(unsigned long cr3, unsigned long va, unsigned lon
     cr3 &= TM_PG_FRAME;
     for (int shift = 39; shift >= 12; shift -= 9) {
         unsigned long index = (va >> shift) & 0x1fful;
+        if (!psvh_phys_ok(cr3, 4096)) return (unsigned long)-1;
         cr3 = (unsigned long)kernel_getlong(
             (intptr_t)(s_dmap_base + cr3 + index * sizeof(unsigned long)));
         if (!(cr3 & TM_PG_V)) return (unsigned long)-1;
@@ -277,7 +278,8 @@ static int dmap_read_fast(pid_t pid, uintptr_t va, void *buf, size_t len) {
             expected_pa += PS5_PAGE_SIZE;
         }
 
-        if (kernel_copyout((intptr_t)(s_dmap_base + run_pa_start), dst, run_bytes))
+        if (!psvh_phys_ok(run_pa_start, run_bytes) ||
+            kernel_copyout((intptr_t)(s_dmap_base + run_pa_start), dst, run_bytes))
             return -1;
 
         addr += run_bytes;
@@ -1029,8 +1031,14 @@ int tm_cap_grab_rows(int y0, int y1) {
 
 int tm_cap_grab(void) { return tm_cap_grab_rows(0, TM_H); }
 
-static int tm_cap_grab_rgb_wh(int ow, int oh, uint8_t *rgb_out) {
+/* The picture in the size ow x oh, of which only the rows [oy0, oy1) are read
+ * and written: a subtitle needs a tenth of the screen. */
+static int grab_rgb_rows(int ow, int oh, int oy0, int oy1, uint8_t *rgb_out) {
     if (ow <= 0 || oh <= 0 || !rgb_out) return -1;
+    if (oy0 < 0) oy0 = 0;
+    if (oy1 > oh) oy1 = oh;
+    if (oy1 <= oy0) return 0;
+    const int whole = oy0 == 0 && oy1 == oh;
     if (ensure_buffers()) {
         snprintf(s_status, sizeof s_status, "thiếu bộ nhớ");
         return -1;
@@ -1043,16 +1051,22 @@ static int tm_cap_grab_rgb_wh(int ow, int oh, uint8_t *rgb_out) {
         if (s_fmt == FMT_P010_LINEAR) {
             init_pq_lut();
             uint64_t fbase = s_region + (uint64_t)s_newest * P010_FRAME;
-            if (proc_read(s_pid, fbase, s_tiled, P010_YSIZE) ||
-                proc_read(s_pid, fbase + P010_YSIZE, s_uvtiled, P010_UVSIZE)) {
+            const int r0 = whole ? 0 : ((oy0 * TM_H) / oh) & ~1;
+            int r1 = ((oy1 - 1) * TM_H) / oh + 2;
+            if (r1 > TM_H) r1 = TM_H;
+            const size_t y_at = (size_t)r0 * P010_ROW_B, uv_at = (size_t)(r0 >> 1) * P010_ROW_B;
+            const size_t y_len = whole ? P010_YSIZE : (size_t)(r1 - r0) * P010_ROW_B;
+            const size_t uv_len = whole ? P010_UVSIZE : (size_t)(((r1 - 1) >> 1) - (r0 >> 1) + 1) * P010_ROW_B;
+            if (proc_read(s_pid, fbase + y_at, s_tiled + y_at, y_len) ||
+                proc_read(s_pid, fbase + P010_YSIZE + uv_at, s_uvtiled + uv_at, uv_len)) {
                 invalidate_capture("đọc khung hình P010 lỗi, sẽ dò lại");
                 continue;
             }
-            if (!live_buffers_match_fmt(P010_YSIZE, P010_UVSIZE)) {
+            if (whole && !live_buffers_match_fmt(P010_YSIZE, P010_UVSIZE)) {
                 invalidate_capture("vùng P010 đã đổi, đang dò lại");
                 continue;
             }
-            for (int oy = 0; oy < oh; oy++) {
+            for (int oy = oy0; oy < oy1; oy++) {
                 int py = (oy * TM_H) / oh;
                 int py2 = (oh < TM_H && py + 1 < TM_H) ? (py + 1) : py;
                 const uint16_t *yrow  = (const uint16_t *)(s_tiled + (size_t)py  * P010_ROW_B);
@@ -1089,16 +1103,23 @@ static int tm_cap_grab_rgb_wh(int ow, int oh, uint8_t *rgb_out) {
             size_t y_bytes = (size_t)sy1 * V12_STRIP;
             size_t uv_bytes = (size_t)uy1 * V12_UV_STRIP;
             uint64_t fbase = s_region + (uint64_t)s_newest * V12_FRAME;
-            if (proc_read(s_pid, fbase, s_tiled, y_bytes) ||
-                proc_read(s_pid, fbase + V12_UV_OFF, s_uvtiled, uv_bytes)) {
+            const int r0 = (oy0 * TM_H) / oh;
+            int r1 = ((oy1 - 1) * TM_H) / oh + 1;
+            if (r1 >= TM_H) r1 = TM_H - 1;
+            const int s0 = r0 >> 3, u0 = r0 >> 4;
+            const size_t y_at = (size_t)s0 * V12_STRIP, uv_at = (size_t)u0 * V12_UV_STRIP;
+            const size_t y_len = whole ? y_bytes : (size_t)((r1 >> 3) - s0 + 1) * V12_STRIP;
+            const size_t uv_len = whole ? uv_bytes : (size_t)((r1 >> 4) - u0 + 1) * V12_UV_STRIP;
+            if (proc_read(s_pid, fbase + y_at, s_tiled + y_at, y_len) ||
+                proc_read(s_pid, fbase + V12_UV_OFF + uv_at, s_uvtiled + uv_at, uv_len)) {
                 invalidate_capture("đọc khung hình lỗi, sẽ dò lại");
                 continue;
             }
-            if (!live_buffers_match_fmt(y_bytes, uv_bytes)) {
+            if (whole && !live_buffers_match_fmt(y_bytes, uv_bytes)) {
                 invalidate_capture("định dạng HDR/SDR đã chuyển, đang dò lại");
                 continue;
             }
-            for (int oy = 0; oy < oh; oy++) {
+            for (int oy = oy0; oy < oy1; oy++) {
                 int py = (oy * TM_H) / oh;
                 int py2 = (oh < TM_H && py + 1 < TM_H) ? (py + 1) : py;
                 int ys = py >> 3, yr = py & 7;
@@ -1142,16 +1163,23 @@ static int tm_cap_grab_rgb_wh(int ow, int oh, uint8_t *rgb_out) {
             size_t y_bytes = (size_t)sy1 * strip_b;
             size_t uv_bytes = (size_t)uy1 * strip_b;
             uint64_t fbase = s_region + (uint64_t)s_newest * s_frame_stride;
-            if (proc_read(s_pid, fbase, s_tiled, y_bytes) ||
-                proc_read(s_pid, fbase + y_off_uv, s_uvtiled, uv_bytes)) {
+            const int r0 = (oy0 * ch) / oh;
+            int r1 = ((oy1 - 1) * ch) / oh + 1;
+            if (r1 >= ch) r1 = ch - 1;
+            const int s0 = r0 >> 4, u0 = r0 >> 5;
+            const size_t y_at = (size_t)s0 * strip_b, uv_at = (size_t)u0 * strip_b;
+            const size_t y_len = whole ? y_bytes : (size_t)((r1 >> 4) - s0 + 1) * strip_b;
+            const size_t uv_len = whole ? uv_bytes : (size_t)((r1 >> 5) - u0 + 1) * strip_b;
+            if (proc_read(s_pid, fbase + y_at, s_tiled + y_at, y_len) ||
+                proc_read(s_pid, fbase + y_off_uv + uv_at, s_uvtiled + uv_at, uv_len)) {
                 invalidate_capture("đọc khung hình lỗi, sẽ dò lại");
                 continue;
             }
-            if (!live_buffers_match_fmt(y_bytes, uv_bytes)) {
+            if (whole && !live_buffers_match_fmt(y_bytes, uv_bytes)) {
                 invalidate_capture("định dạng SDR/HDR đã chuyển, đang dò lại");
                 continue;
             }
-            for (int oy = 0; oy < oh; oy++) {
+            for (int oy = oy0; oy < oy1; oy++) {
                 int py = (oy * ch) / oh;
                 int py2 = (oh < ch && py + 1 < ch) ? (py + 1) : py;
                 const uint8_t *ystrip = s_tiled + (size_t)(py >> 4) * strip_b;
@@ -1190,16 +1218,21 @@ static int tm_cap_grab_rgb_wh(int ow, int oh, uint8_t *rgb_out) {
     return -1;
 }
 
+int tm_cap_grab_rgb_band(int y0, int y1, int s, uint8_t *whole_rgb) {
+    if (s < 1) s = 1;
+    return grab_rgb_rows(TM_W / s, TM_H / s, y0 / s, (y1 + s - 1) / s, whole_rgb);
+}
+
 int tm_cap_grab_rgb(int x, int y, int w, int h, int s, uint8_t *rgb_out) {
     if (s < 1) s = 1;
     if (x == 0 && y == 0 && w == TM_W && h == TM_H) {
-        return tm_cap_grab_rgb_wh(TM_W / s, TM_H / s, rgb_out);
+        return grab_rgb_rows(TM_W / s, TM_H / s, 0, TM_H / s, rgb_out);
     }
     int ow = w / s, oh = h / s;
     if (ow < 1 || oh < 1 || !rgb_out) return -1;
     uint8_t *full = (uint8_t *)malloc((size_t)TM_W * (size_t)TM_H * 3);
     if (!full) return -1;
-    if (tm_cap_grab_rgb_wh(TM_W, TM_H, full) != 0) {
+    if (grab_rgb_rows(TM_W, TM_H, 0, TM_H, full) != 0) {
         free(full);
         return -1;
     }

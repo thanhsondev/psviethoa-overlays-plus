@@ -23,6 +23,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "overlay"))
+import payload_common
+
 _default_sdk = Path(r"D:\ps5sdk") if Path(r"D:\ps5sdk").exists() else (HERE / "tools" / "ps5sdk" / "ps5-payload-sdk")
 SDK = Path(os.environ.get("PS5_SDK", str(_default_sdk)))
 SYS = SDK / "target"
@@ -43,7 +46,7 @@ TARGETS = {
     "engine": {
         "dir": TM_DIR,
         "sources": ["tm_engine_main.cpp", "tm_service.cpp", "tm_translate.cpp", "tm_local_mt.cpp",
-                    "tm_ocr.cpp", "tm_capture.c", "tm_tts.cpp"],
+                    "tm_ocr.cpp", "tm_screen.cpp", "tm_capture.c", "tm_tts.cpp"],
         "objdir": HERE / "build" / "engine",
         "out": "tm_engine.elf",
         "libs": ["-lkernel_sys"],
@@ -105,12 +108,12 @@ def build(name: str) -> Path:
     objdir = t.get("objdir", t["dir"] / "obj")
     objdir.mkdir(parents=True, exist_ok=True)
     objs, jobs = [], []
-    for src in t["sources"]:
-        src_p = t["dir"] / src
+    sources = [t["dir"] / src for src in t["sources"]] + ([payload_common.GUARD] if t.get("ort") else [])
+    for src_p in sources:
         obj = objdir / (src_p.stem + ".o")
         is_cxx = src_p.suffix in (".cpp", ".cc")
         cc = tool("clang++") if is_cxx else tool("clang")
-        flags = list(COMMON)
+        flags = list(COMMON) + (payload_common.FLAGS if t.get("ort") else [])
         if is_cxx:
             # libc++ headers must come before the C headers (<cmath> include_next)
             i = flags.index("-isystem")
@@ -123,6 +126,8 @@ def build(name: str) -> Path:
         objs.append(obj)
     with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
         list(pool.map(lambda job: run(job, env), jobs))
+    if t.get("ort"):
+        payload_common.check_kernel_calls(tool("llvm-nm"), objs)
     out = objdir / t["out"] if "objdir" in t else t["dir"] / t["out"]
     libs = []
     if t.get("ort"):

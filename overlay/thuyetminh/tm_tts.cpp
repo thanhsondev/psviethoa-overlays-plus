@@ -167,6 +167,23 @@ static pid_t find_game_or_shell_pid(bool want_shell) {
   return -1;
 }
 
+/* The audio port of a game only opens with the credentials of the system. No
+ * other thread may touch the kernel meanwhile: it would keep the wrong ones. */
+struct RaisedAuth {
+  uint64_t old;
+  RaisedAuth() {
+    psvh_kernel_lock();
+    old = kernel_get_ucred_authid(getpid());
+    kernel_set_ucred_authid(getpid(), 0x4801000000000013ULL);
+  }
+  ~RaisedAuth() {
+    if (old) kernel_set_ucred_authid(getpid(), old);
+    psvh_kernel_unlock();
+  }
+  RaisedAuth(const RaisedAuth&) = delete;
+  RaisedAuth& operator=(const RaisedAuth&) = delete;
+};
+
 struct AudioOut {
   void* lib = nullptr;
   fn_audio_init_t init = nullptr;
@@ -197,8 +214,17 @@ struct AudioOut {
   }
 
   bool ensure_open() {
-    uint64_t old_auth = kernel_get_ucred_authid(getpid());
-    kernel_set_ucred_authid(getpid(), 0x4801000000000013ULL);
+    /* Every line comes through here. Changing the credentials writes to the
+     * kernel, so leave them alone while the port still fits the game. */
+    if (handle >= 0 && attached_pid > 0 && find_game_or_shell_pid(false) == attached_pid) return true;
+    tm_first_run("mở loa cho giọng đọc");
+    const bool ok = open_port();
+    tm_first_run("đọc hình của game, loa đã mở");
+    return ok;
+  }
+
+  bool open_port() {
+    const RaisedAuth raised;
     if (!lib) {
       const char* names[] = {
           "libSceAudioOut.sprx",
@@ -212,7 +238,6 @@ struct AudioOut {
       }
       if (!lib) {
         tm_log("TTS audio: dlopen libSceAudioOut failed: %s", dlerror() ? dlerror() : "?");
-        if (old_auth) kernel_set_ucred_authid(getpid(), old_auth);
         return false;
       }
       init      = (fn_audio_init_t)dlsym(lib, "sceAudioOutInit");
@@ -224,17 +249,11 @@ struct AudioOut {
       getfocus  = (fn_audio_getfocus_t)dlsym(lib, "sceAudioOutGetFocusEnablePid");
       attach    = (fn_audio_attach_t)dlsym(lib, "sceAudioOutAttachToApplicationByPid");
       portstate = (fn_audio_portstate_t)dlsym(lib, "sceAudioOutGetPortState");
-      if (!open || !output) {
-        if (old_auth) kernel_set_ucred_authid(getpid(), old_auth);
-        return false;
-      }
+      if (!open || !output) return false;
       if (init) init();
     }
     attach_focus();
-    if (handle >= 0) {
-      if (old_auth) kernel_set_ucred_authid(getpid(), old_auth);
-      return true;
-    }
+    if (handle >= 0) return true;
     int32_t init_uid = -1;
     if (void* ulib = dlopen("libSceUserService.sprx", RTLD_NOW)) {
       typedef int (*fn_uinit_t)(const void*);
@@ -262,7 +281,6 @@ struct AudioOut {
             handle = h;
             if (fallback_h >= 0 && fn_close) fn_close(fallback_h);
             if (setvol) { int32_t vol[2] = {32768, 32768}; setvol(handle, 0x3, vol); }
-            if (old_auth) kernel_set_ucred_authid(getpid(), old_auth);
             return true;
           }
           if (fallback_h < 0) fallback_h = h;
@@ -273,10 +291,8 @@ struct AudioOut {
     if (fallback_h >= 0) {
       handle = fallback_h;
       if (setvol) { int32_t vol[2] = {32768, 32768}; setvol(handle, 0x3, vol); }
-      if (old_auth) kernel_set_ucred_authid(getpid(), old_auth);
       return true;
     }
-    if (old_auth) kernel_set_ucred_authid(getpid(), old_auth);
     return false;
   }
 
@@ -1306,7 +1322,7 @@ void* player_main(void*) {
 }
 
 void* worker_main(void*) {
-  tm_thread_background();
+  tm_thread_priority(TM_VOICE_PRIORITY);
   TtsState& s = st();
   tm_speech::ClipCache cache;
   while (true) {
@@ -1416,6 +1432,9 @@ void* worker_main(void*) {
   return nullptr;
 }
 
+/* Measured in The Witcher 3 on a PS5: 1.1 to 4.9 s, Kokoro and Trà Đá 0.1 to 0.9 s. */
+constexpr const char* kVieneuNote = "VieNeu, giọng nặng: trễ 1–5 giây khi chơi game";
+
 bool load_vieneu_voices_bin(TtsState& s, const std::string& path) {
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return false;
@@ -1452,9 +1471,9 @@ bool load_vieneu_voices_bin(TtsState& s, const std::string& path) {
     std::string ds = desc;
     /* Normalize "Nam · Nam · ..." / "Nữ · Nam · ..." -> "Miền Nam · ..." for Southern filter */
     if (ds.find("· Nam ·") != std::string::npos) {
-      ds = std::string("Miền Nam · ") + (v.gender == "female" ? "Nữ · " : "Nam · ") + "VieNeu Stream";
+      ds = std::string("Miền Nam · ") + (v.gender == "female" ? "Nữ · " : "Nam · ") + kVieneuNote;
     } else {
-      ds = std::string("Miền Bắc · ") + (v.gender == "female" ? "Nữ · " : "Nam · ") + "VieNeu Stream";
+      ds = std::string("Miền Bắc · ") + (v.gender == "female" ? "Nữ · " : "Nam · ") + kVieneuNote;
     }
     v.desc = ds;
     v.engine = ENG_VIENEU;
@@ -1658,7 +1677,7 @@ static void* custom_ort_thread_trampoline(void* p) {
   OrtThreadWorkerFn fn = arg->fn;
   void* param = arg->param;
   delete arg;
-  tm_thread_background();
+  tm_thread_priority(TM_VOICE_PRIORITY);
   fn(param);
   return nullptr;
 }
@@ -1737,12 +1756,12 @@ extern "C" int tm_tts_init(const char* dir, int threads) {
       s.has_piper = true;
       struct PiperPreset { const char* id; const char* name; const char* gender; const char* desc; int sid; float pitch; float rate; };
       static const PiperPreset kPiper[] = {
-          {"piper:hatde",    "Hạt Dẻ",             "female", "Miền Bắc · Nữ ấm áp, không trễ (~0,3s)",       0, 1.00f, 0.99f},
-          {"piper:quanghuy", "Quang Huy",          "male",   "Miền Bắc · Nam ấm áp, không trễ (~0,3s)",      2, 1.00f, 0.65f},
-          {"piper:daihai",   "Đại Hải",            "male",   "Miền Bắc · Nam trầm, không trễ (~0,3s)",       2, 0.88f, 0.65f},
-          {"piper:lyly",     "Ly Ly",              "female", "Miền Bắc · Nữ trong trẻo, không trễ (~0,3s)",  1, 1.00f, 0.57f},
-          {"piper:thuha",    "Thu Hà",             "female", "Miền Bắc · Nữ tự nhiên, không trễ (~0,3s)",    3, 1.00f, 0.75f},
-          {"piper:yennhi",   "Yến Nhi (Miền Nam)", "female", "Miền Nam · Nữ nhẹ nhàng, không trễ (~0,3s)",   4, 1.00f, 1.00f},
+          {"piper:hatde",    "Hạt Dẻ",             "female", "Miền Bắc · Nữ ấm áp (~0,3–1,5s khi chơi)",       0, 1.00f, 0.99f},
+          {"piper:quanghuy", "Quang Huy",          "male",   "Miền Bắc · Nam ấm áp (~0,3–1,5s khi chơi)",      2, 1.00f, 0.65f},
+          {"piper:daihai",   "Đại Hải",            "male",   "Miền Bắc · Nam trầm (~0,3–1,5s khi chơi)",       2, 0.88f, 0.65f},
+          {"piper:lyly",     "Ly Ly",              "female", "Miền Bắc · Nữ trong trẻo (~0,3–1,5s khi chơi)",  1, 1.00f, 0.57f},
+          {"piper:thuha",    "Thu Hà",             "female", "Miền Bắc · Nữ tự nhiên (~0,3–1,5s khi chơi)",    3, 1.00f, 0.75f},
+          {"piper:yennhi",   "Yến Nhi (Miền Nam)", "female", "Miền Nam · Nữ nhẹ nhàng (~0,3–1,5s khi chơi)",   4, 1.00f, 1.00f},
       };
       for (const auto& pp : kPiper) {
         Voice v;
@@ -1754,6 +1773,10 @@ extern "C" int tm_tts_init(const char* dir, int threads) {
     if (have({"text_encoder.ort", "duration_predictor.ort", "vector_estimator.ort",
               "codec_decoder.ort", "vi_g2p.tsv"}))
       s.has_vieneu = load_vieneu_voices_bin(s, d + "/voices_v3_nano.bin");
+
+    /* Whoever has not chosen a voice gets a light one. */
+    for (size_t i = 0; i < s.voices.size(); ++i)
+      if (s.voices[i].id == "piper:hatde") s.default_voice = (int)i;
 
     if (!s.has_kokoro && !s.has_trada && !s.has_piper && !s.has_vieneu) {
       snprintf(s.status, sizeof s.status, "thiếu model TTS trong %s", dir);

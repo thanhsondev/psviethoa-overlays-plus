@@ -8,6 +8,7 @@
 #include "tm_local_mt.h"
 #include "tm_local_rules.hpp"
 #include "tm_saved.hpp"
+#include "tm_sentences.hpp"
 
 #include <dirent.h>
 #include <sys/stat.h>
@@ -198,6 +199,7 @@ std::string ui_label_key(const std::string& src) {
   for (size_t i = 0; i < src.size();) {
     unsigned cp = fold_ascii_lower(next_utf8(src, i));
     if ((cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9')) k += (char)cp;
+    else if (cp == '+' && !k.empty()) k += '+';   /* "New Game+" is not "New Game" */
   }
   return k;
 }
@@ -772,6 +774,7 @@ std::vector<GameProfile> g_profiles;
 std::unordered_map<std::string, size_t> g_id_to_idx;
 std::unordered_map<std::string, std::string> g_tid_to_id;
 std::unordered_map<std::string, std::string> g_common_ui;
+std::unordered_map<std::string, std::string> g_menu_ui;   /* only for menu labels: too ambiguous in dialogue */
 
 GameProfile g_default_profile{
   "default",
@@ -868,9 +871,14 @@ std::vector<std::string> saved_ids(const std::string& dir) {
   return ids;
 }
 
-bool lookup_common_ui_locked(const std::string& src, std::string* vi_out) {
+bool lookup_common_ui_locked(const std::string& src, std::string* vi_out, bool menu = false) {
   std::string k = ui_label_key(src);
   if (k.empty()) return false;
+  if (menu)
+    if (auto m = g_menu_ui.find(k); m != g_menu_ui.end()) {
+      *vi_out = m->second;
+      return true;
+    }
   auto it = g_common_ui.find(k);
   if (it != g_common_ui.end()) {
     *vi_out = it->second;
@@ -922,9 +930,10 @@ void tm_tr_init(const char* viethoa_dir, const char* cache_dir) {
   g_id_to_idx.clear();
   g_tid_to_id.clear();
   g_common_ui.clear();
+  g_menu_ui.clear();
 
-  {
-    std::string p = g_vh_dir + "/common_ui.tsv";
+  for (auto [name, table] : {std::pair{"/common_ui.tsv", &g_common_ui}, std::pair{"/menu_ui.tsv", &g_menu_ui}}) {
+    std::string p = g_vh_dir + name;
     FILE* f = fopen(p.c_str(), "r");
     if (f) {
       char line[2048];
@@ -935,7 +944,7 @@ void tm_tr_init(const char* viethoa_dir, const char* cache_dir) {
         char* vi = tab + 1;
         vi[strcspn(vi, "\r\n")] = '\0';
         std::string k = ui_label_key(line);
-        if (!k.empty() && vi[0]) g_common_ui[k] = vi;
+        if (!k.empty() && vi[0]) (*table)[k] = vi;
       }
       fclose(f);
     }
@@ -1156,7 +1165,7 @@ void tm_tr_translate(const std::string& src, const TmTrConfig& cfg, bool push_co
     int after = (g_last_pos >= 0 && (t0 - g_last_pos_at) < 30000.0) ? g_last_pos : -1;
     std::string hit;
 
-    if (lookup_common_ui_locked(clean_src, &hit)) {
+    if (lookup_common_ui_locked(clean_src, &hit, cfg.menu)) {
       g_hits_viethoa++;
       g_last_engine = "viethoa";
       g_last_match_kind = "ui";
@@ -1172,7 +1181,7 @@ void tm_tr_translate(const std::string& src, const TmTrConfig& cfg, bool push_co
     }
 
     MemMatch mm;
-    if (g_active_viethoa.find(clean_src, after, &mm)) {
+    if (g_active_viethoa.find(clean_src, cfg.menu ? -1 : after, &mm)) {
       g_hits_viethoa++;
       g_last_engine = "viethoa";
       g_last_match_kind = mm.kind;
@@ -1235,7 +1244,16 @@ void tm_tr_translate(const std::string& src, const TmTrConfig& cfg, bool push_co
    * console, so an OCR miss never opens a socket or falls back to a cloud API. */
   {
     std::string vi, err;
-    const bool ok = tm_mt_translate(clean_src, vi, err);
+    /* The model knows single sentences: of two at once it likes to drop one. */
+    bool ok = true;
+    for (const std::string& part : tm_sentences::sentences(clean_src)) {
+      std::string one;
+      if (!(ok = tm_mt_translate(part, one, err))) break;
+      /* The model writes this for a sign it does not know. */
+      for (size_t k; (k = one.find("_BAR_")) != std::string::npos;) one.erase(k, 5 + (k + 5 < one.size() && one[k + 5] == ' '));
+      if (!vi.empty() && !one.empty()) vi += ' ';
+      vi += one;
+    }
     const float elapsed = (float)(tr_now_ms() - t0);
     {
       std::lock_guard<std::mutex> g(g_tr_mu);
@@ -1250,10 +1268,8 @@ void tm_tr_translate(const std::string& src, const TmTrConfig& cfg, bool push_co
       g_last_error = err;
       if (ok) {
         ++g_hits_local;
-        if (push_context) {
-          if (keep) save_line_locked(clean_src, vi);
-          record_sent_locked(clean_src, false, tr_now_ms());
-        }
+        if (keep && (push_context || cfg.menu)) save_line_locked(clean_src, vi);
+        if (push_context) record_sent_locked(clean_src, false, tr_now_ms());
       } else {
         ++g_errors_local;
       }

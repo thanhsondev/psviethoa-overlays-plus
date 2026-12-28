@@ -8,6 +8,7 @@
 #include "psvh_lang_loader.h"
 #include "psvh_dns.h"
 #include "psvh_mvfg.h"
+#include "psvh_start.h"
 #include "../common/log.h"
 #include <pthread.h>
 #include <stdio.h>
@@ -135,6 +136,7 @@ int main(int argc, char const* argv[]) {
     /* Chon ngon ngu (tieng Viet neu may de tieng Viet, con lai tieng Anh)
      * truoc moi thong bao. Phai sau jailbreak de doc duoc /data. */
     psvh_lang_init();
+    psvh_start_begin();
 
     uint64_t orig_authid = set_ucred_to_ptrace();
     LOG_INFO("set_ucred_to_ptrace original_authid: 0x%lx", (unsigned long)orig_authid);
@@ -163,10 +165,12 @@ int main(int argc, char const* argv[]) {
     } else {
         LOG_INFO("Found SceShellUI PID: %d. Injecting overlay payload...", shellui_pid);
     }
+    psvh_start_stage("nạp overlay");
     if (!overlay_running && psvh_menu_art_install() != 0)
         LOG_WARN("Khong ghi duoc anh menu, dung khung mau");
     if (!overlay_running && !inject_elf_into_pid(shellui_pid, overlay_payload_start)) {
         LOG_ERROR("Failed to inject overlay payload into SceShellUI!");
+        psvh_start_stop();
         restore_authid(orig_authid);
         notify_send(PSVH_T("PSVietHoa: chưa nạp được. Hãy nạp lại một lần nữa.",
                            "PSVietHoa: loading failed. Please load it again."));
@@ -187,6 +191,7 @@ int main(int argc, char const* argv[]) {
      * cheat la thu that, thong bao va tile chi la trang tri. Cac luong cua
      * dich vu la detached, nen du main() co treo o notify ben duoi thi tien
      * trinh van song va cong 8387 van phuc vu. */
+    psvh_start_stage("chạy dịch vụ nền");
     psvh_cheat_daemon_ask_old_to_quit();
     LOG_INFO("Da yeu cau dich vu cheat cu (neu co) tu tat");
 
@@ -219,6 +224,7 @@ int main(int argc, char const* argv[]) {
 
     if (!cheat_ok) {
         LOG_WARN("Khong co dich vu cheat — loader thoat, overlay van chay");
+        psvh_start_stop();
         return 0;
     }
 
@@ -233,10 +239,12 @@ int main(int argc, char const* argv[]) {
     psvh_dns_init();
 
     /* PSVIETHOA: "tu chay mvfg cung overlay" (menu cheat, tab GTA VI). */
-    psvh_mvfg_autostart();
+    if (!psvh_start_careful()) psvh_mvfg_autostart();
     while (psvh_cheat_daemon_alive()) {
         sleep(1);
+        psvh_start_tick();
     }
+    psvh_start_stop();
 
     LOG_INFO("Dich vu cheat da tat, loader thoat");
     return 0;

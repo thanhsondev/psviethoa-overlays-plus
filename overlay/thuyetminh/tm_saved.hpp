@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
+#include "tm_sentences.hpp"
 #include "tm_file.hpp"
 
 #include <cstdio>
@@ -17,7 +18,7 @@ namespace tm_saved {
 
 constexpr size_t max_lines = 8192;
 constexpr float min_conf = .85f;   // less certain readings are shown but not kept
-constexpr char file_head[] = "#tm-saved 2";
+constexpr char file_head[] = "#tm-saved 3";
 
 inline std::string one_line(std::string s) {
   for (char& c : s) if (c == '\t' || c == '\r' || c == '\n') c = ' ';
@@ -146,6 +147,8 @@ class Store {
       if (!tab || tab == line) continue;
       *tab++ = 0;
       ++result.read;
+      /* Older versions translated several sentences at once and lost some. */
+      if (!result.current && tm_sentences::sentences(line).size() > 1) continue;
       add(line, tab);
     }
     fclose(f);

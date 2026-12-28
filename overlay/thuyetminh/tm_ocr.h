@@ -31,6 +31,18 @@ const char *tm_ocr_status(void);
 int tm_ocr_run(const uint8_t *gray, int w, int h, int pitch,
                tm_ocr_line_t *out, int max, tm_ocr_timing_t *timing);
 
+/* Only find text: boxes as x0, y0, x1, y1.  The picture is searched at `limit`
+ * pixels on its longer side, small lettering needs more.  Number or -1. */
+int tm_ocr_find(const uint8_t *gray, int w, int h, int pitch, int limit, int (*out)[4], int max);
+
+/* Read the text in a picture that holds one line.  Returns the confidence. */
+float tm_ocr_read(const uint8_t *gray, int w, int h, int pitch, char *out, int cap);
+
 #ifdef __cplusplus
 }
+
+#include <vector>
+namespace tm_screen { struct Line; }
+/* Read one box.  Texts that stand apart come back as separate lines. */
+std::vector<tm_screen::Line> tm_ocr_read_box(const uint8_t *gray, int pitch, int x0, int y0, int x1, int y1);
 #endif

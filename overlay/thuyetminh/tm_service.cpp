@@ -15,9 +15,13 @@
 #include "tm_speech.hpp"
 #include "tm_voice.hpp"
 #include "tm_ocr.h"
+#include "tm_screen.hpp"
+#include "tm_screen.h"
 #include "tm_translate.h"
 #include "tm_local_mt.h"
 #include "tm_tts.h"
+#include "../common/psvh_pid.h"
+#include "../common/psvh_start_guard.h"
 
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -30,6 +34,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <ps5/kernel.h>
 #include <ps5/klog.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -222,10 +227,15 @@ struct Region {
   int x = 320, y = 860, w = 1280, h = 150;
   bool on = true;
   std::string name = "Phụ đề chính";
+  bool floats = false;       /* nobody placed it: it may move to where the subtitles are */
   /* runtime, not saved */
   std::string text;
   float conf = 0;
   double at = 0;
+  SubBox seen;               /* where its last line stood, may stick out of the region */
+  unsigned line = 0;         /* the subtitle that stands there now, 0 = none */
+  bool menu = false;         /* a menu stands there now: its rows are not subtitles */
+  double menu_at = 0;        /* when text was last seen in it */
 };
 
 struct Settings {
@@ -239,6 +249,8 @@ struct Settings {
   int sub_size = 32;         /* TV subtitle font size (20..54) */
   int sub_y = 928;           /* TV subtitle Y position when !sub_cover */
   int sub_bg = 100;          /* TV subtitle black background opacity (0..100%) */
+  bool sub_match = false;    /* subtitle in the place, colours and size of the original */
+  bool menu_tr = false;      /* translate every text of the game's menus in its place */
   std::string sub_color = "#FFFFFF";
   std::string voice;
   double speed = 1.0;
@@ -330,19 +342,34 @@ struct ActiveSub {
   SubBox box;
   double shown_at = 0;
   double expires_at = 0;
+  unsigned id = 0;
+  bool there = false;        /* the original is on the screen */
 } g_sub;
+unsigned g_sub_ids = 0;
+double g_line_at = 0;       /* when dialogue last had something new */
 
 /* Async translation job queue so model inference never blocks the OCR watch thread */
 struct PendingTrJob {
   int reg_idx = 0;
+  unsigned line = 0;         /* its number, known to the screen reader */
   std::string raw_acc;
   std::string fresh;
   float conf = 0.0f;
   SubBox box;
   unsigned generation;
   unsigned speech_epoch;
+  bool vietnamese = false;   /* the game speaks Vietnamese: only for the voice */
 };
 unsigned g_speech_epoch = 0;
+
+/* What a line is. The reader looks around while the line is being translated. */
+struct Verdict { unsigned line; bool menu, voice; };
+std::deque<Verdict> g_verdicts;
+
+const Verdict* verdict_locked(unsigned line) {
+  for (const Verdict& v : g_verdicts) if (v.line == line) return &v;
+  return nullptr;
+}
 unsigned g_translation_overflow = 0;
 bool g_tts_loading = true;
 bool g_starting = true;     /* text reader and voices are still loading */
@@ -426,6 +453,70 @@ extern "C" void tm_log(const char* fmt, ...) {
   klog_printf("[thuyetminh] %s\n", msg);
 }
 
+/* What a new build is doing in its first minutes, see psvh_start_guard.h. */
+class FirstRun {
+ public:
+  void stage(const char* what) {
+    std::lock_guard<std::mutex> g(mu_);
+    if (proven_ || stage_ == what) return;
+    stage_ = what;
+    open_ = psvh_guard_try(&guard_, build(), what) != 0;
+    proven_ = !open_;
+  }
+  void live(double now) {
+    std::lock_guard<std::mutex> g(mu_);
+    if (!open_) return;
+    if (since_ < 0) {
+      since_ = now;
+      stage_ = "đọc hình của game";
+      psvh_guard_write(&guard_, build(), "trying", stage_.c_str());
+    } else if (now - since_ > kProvenMs) {
+      psvh_guard_write(&guard_, build(), "ok", stage_.c_str());
+      open_ = false;
+      proven_ = true;
+      tm_log("bản %s đã chạy ổn định trong game", build());
+    }
+  }
+  /* The game was closed or translation switched off: no step is open. */
+  void stop() {
+    std::lock_guard<std::mutex> g(mu_);
+    if (open_) psvh_guard_write(&guard_, build(), "idle", stage_.c_str());
+    open_ = false;
+    stage_.clear();
+    since_ = -1;
+  }
+  /* The engine leaves; the reading thread must not open a note behind it. */
+  void end() {
+    stop();
+    std::lock_guard<std::mutex> g(mu_);
+    if (open_) psvh_guard_write(&guard_, build(), "idle", stage_.c_str());
+    open_ = false;
+    proven_ = true;
+  }
+  static const char* build() {
+    static const std::string text = [] {
+      const uint32_t fw = kernel_get_fw_version();
+      char b[48];
+      snprintf(b, sizeof b, "%s %s fw%x.%02x", PSVH_VERSION, PSVH_BUILD, fw >> 24, (fw >> 16) & 0xff);
+      return std::string(b);
+    }();
+    return text.c_str();
+  }
+
+ private:
+  static constexpr double kProvenMs = 5 * 60 * 1000;
+  const psvh_guard_t guard_ = PSVH_GUARD_ENGINE;
+  std::mutex mu_;
+  std::string stage_;
+  bool open_ = false, proven_ = false;
+  double since_ = -1;
+};
+FirstRun g_first_run;
+
+extern "C" void tm_first_run(const char* stage) { g_first_run.stage(stage); }
+extern "C" void tm_first_run_stop(void) { g_first_run.stop(); }
+extern "C" void tm_first_run_end(void) { g_first_run.end(); }
+
 namespace {
 
 /* ------------------------------------------------------- persistence */
@@ -459,6 +550,8 @@ bool save_settings_locked() {
   num("sub_size", g_set.sub_size);
   num("sub_y", g_set.sub_y);
   num("sub_bg", g_set.sub_bg);
+  num("sub_match", g_set.sub_match);
+  num("menu_tr", g_set.menu_tr);
   text("sub_color", g_set.sub_color);
   text("voice", g_set.voice);
   real("speed", g_set.speed);
@@ -498,6 +591,8 @@ void load_settings_locked() {
     else if (!strcmp(line, "sub_size")) g_set.sub_size = std::max(18, std::min(atoi(v), 58));
     else if (!strcmp(line, "sub_y")) g_set.sub_y = std::max(100, std::min(atoi(v), 1040));
     else if (!strcmp(line, "sub_bg")) g_set.sub_bg = std::max(0, std::min(atoi(v), 100));
+    else if (!strcmp(line, "sub_match")) g_set.sub_match = atoi(v) != 0;
+    else if (!strcmp(line, "menu_tr")) g_set.menu_tr = atoi(v) != 0;
     else if (!strcmp(line, "sub_color") && v[0] == '#') g_set.sub_color = v;
     else if (!strcmp(line, "voice")) g_set.voice = v;
     else if (!strcmp(line, "speed")) g_set.speed = atof(v);
@@ -540,6 +635,7 @@ bool save_regions_locked() {
     char b[96];
     snprintf(b, sizeof b, "region=%d|%d|%d|%d|%d|", r.on ? 1 : 0, r.x, r.y, r.w, r.h);
     o += b + clean_field(r.name) + "\n";
+    if (r.floats) o += "auto=1\n";
   }
   return tm_replace_file(profile_path(g_profile), o);
 }
@@ -556,6 +652,7 @@ bool load_regions_locked(const std::string& name) {
       bound_cat = line + 11;
       continue;
     }
+    if (!strcmp(line, "auto=1") && !out.empty()) { out.back().floats = true; continue; }
     if (strncmp(line, "region=", 7)) continue;
     Region r;
     int on = 1;
@@ -601,6 +698,7 @@ std::string use_profile_locked(const std::string& title) {
       } else {
         if (want != "default") load_regions_locked("default");
         if (g_regions.empty()) g_regions.push_back(Region());
+        if (want != "default" && g_regions.size() == 1) g_regions[0].floats = true;
       }
     }
     tm_log("profile %s (cat='%s'): %zu vùng", g_profile.c_str(), g_profile_catalog_id.c_str(), g_regions.size());
@@ -643,7 +741,7 @@ std::string find_game_title() {
 /* ------------------------------------------------------- the watch loop */
 
 /* A 2x2 sample grid is enough to detect most bright subtitle changes. */
-void take_region_sig(const uint8_t* luma, const Region& r, std::vector<uint8_t>& out, int* range_out) {
+void take_region_sig(const uint8_t* luma, const SubBox& r, std::vector<uint8_t>& out, int* range_out) {
   int sw = (r.w + 1) / 2, sh = (r.h + 1) / 2;
   out.resize((size_t)sw * sh);
   int mn = 255, mx = 0;
@@ -678,7 +776,7 @@ void add_log_locked(int region, const std::string& text, const std::string& src_
   while ((int)g_log.size() > kLogMax) g_log.pop_back();
 }
 
-void set_tv_subtitle_locked(int reg_idx, const std::string& vi, const std::string& src,
+void set_tv_subtitle_locked(int reg_idx, unsigned line, const std::string& vi, const std::string& src,
                             const std::string& source, SubBox box = SubBox{}) {
   double now = now_ms();
   double hold = std::max(4500.0, std::min(12000.0, 2200.0 + (double)vi.size() * 75.0));
@@ -687,19 +785,28 @@ void set_tv_subtitle_locked(int reg_idx, const std::string& vi, const std::strin
   g_sub.source = source;
   g_sub.reg_idx = reg_idx;
   g_sub.box = box;
+  g_sub.id = line;
+  g_sub.there = box.w > 0 && reg_idx < (int)g_regions.size() && g_regions[reg_idx].line == line;
   g_sub.shown_at = now;
-  g_sub.expires_at = now + hold;
+  /* In the place of the original: too late when the next line stands there. */
+  g_sub.expires_at = g_set.sub_match && box.w > 0 && !g_sub.there ? now : now + hold;
 }
 
 /* A paused scene or a slow line keeps its translation for as long as the
  * original stays on screen. An expired or cleared subtitle never comes back. */
 void hold_tv_subtitle_locked(int reg_idx, const Runtime& R, double now) {
   if (g_sub.vi.empty() || g_sub.reg_idx != reg_idx || now >= g_sub.expires_at) return;
-  if (g_sub.expires_at < now + 1500.0 && R.still_shows(g_sub.src)) g_sub.expires_at = now + 1500.0;
+  if (!g_set.sub_match && g_sub.expires_at >= now + 1500.0) return;
+  g_sub.there = R.still_shows(g_sub.src);
+  if (g_sub.there) g_sub.expires_at = std::max(g_sub.expires_at, now + 1500.0);
+  /* In the place of the original it leaves with the original. */
+  else if (g_set.sub_match && g_sub.box.w > 0) g_sub.expires_at = now;
 }
 
 void* translate_worker_thread(void*) {
-  tm_thread_background();
+  tm_thread_priority(TM_TRANSLATE_PRIORITY);
+  Recall<TmTrResult> recall;
+  std::string recall_for;
   while (!g_quit) {
     PendingTrJob job;
     Settings set;
@@ -719,14 +826,44 @@ void* translate_worker_thread(void*) {
         tm_mt_preload();
         continue;
       }
-      if (g_jobs.empty()) continue;
+      if (g_jobs.empty()) {
+        lk.unlock();
+        tm_mt_keep_warm();
+        continue;
+      }
       job = std::move(g_jobs.front());
       g_jobs.pop_front();
       set = g_set;
+      const Verdict* v = verdict_locked(job.line);
+      if (v && v->menu && set.menu_tr && !job.vietnamese) continue;
+    }
+
+    /* Only what people say is spoken. */
+    auto voice = [&](std::unique_lock<std::mutex>& lk) {
+      g_job_cv.wait_for(lk, std::chrono::milliseconds(900), [&] { return verdict_locked(job.line) || g_quit; });
+      const Verdict* v = verdict_locked(job.line);
+      return !v || v->voice;
+    };
+    if (job.vietnamese) {
+      std::unique_lock<std::mutex> lk(g_mu);
+      if (voice(lk) && job.generation == g_regions_gen && g_set.enabled && job.speech_epoch == g_speech_epoch)
+        narrate_locked(job.fresh, job.fresh);
+      continue;
     }
 
     TmTrResult res;
-    tm_tr_translate(job.fresh, set.tr, true, &res, job.conf >= tm_saved::min_conf);
+    /* Another game or another way of translating: what was said before is void. */
+    const std::string now_for = std::to_string(job.generation) + "|" + std::to_string(set.tr.mode) + "|" +
+                                std::to_string(set.tr.style) + "|" + set.tr.catalog_id + "|" + set.tr.extra_prompt;
+    if (now_for != recall_for) { recall.clear(); recall_for = now_for; }
+    if (const TmTrResult* known = recall.find(job.fresh, job.conf, now_ms())) {
+      res = *known;
+      res.elapsed_ms = 0;
+      if (res.source == "opus_mt") res.source = "cache";
+    } else {
+      tm_tr_translate(job.fresh, set.tr, true, &res, job.conf >= tm_saved::min_conf);
+      if (res.ok && !res.text.empty()) recall.add(job.fresh, job.conf, now_ms(), res);
+    }
     if (!res.ok || res.text.empty()) {
       std::lock_guard<std::mutex> g(g_mu);
       if (job.generation == g_regions_gen && g_set.enabled) {
@@ -746,21 +883,27 @@ void* translate_worker_thread(void*) {
     }
 
     {
-      std::lock_guard<std::mutex> g(g_mu);
+      std::unique_lock<std::mutex> lk(g_mu);
+      /* A row of a menu is translated with the rest of that menu. */
+      if (g_set.menu_tr) {
+        voice(lk);
+        const Verdict* v = verdict_locked(job.line);
+        if (v && v->menu) continue;
+      }
       if (job.generation != g_regions_gen || !g_set.enabled) continue;
       /* A name or sign the model leaves as it is: the game shows it already. */
       const bool useful = !res.same || count_letter_words(final_vi) > 2;
-      if (useful && job.speech_epoch == g_speech_epoch)
-        narrate_locked(g_set.skip_speaker ? strip_speaker_prefix(final_vi) : final_vi, job.fresh);
       add_log_locked(job.reg_idx, final_vi,
                      (res.translated && job.fresh != final_vi) ? job.fresh : "",
                      eng_tag, job.conf);
       /* Only render TV subtitle overlay when text was actually translated (never duplicate already-Vietnamese game text) */
       if (useful && g_set.sub_enabled && set.tr.mode != TM_TR_OFF && res.translated && !final_vi.empty()) {
-        set_tv_subtitle_locked(job.reg_idx, final_vi, job.fresh, eng_tag, job.box);
+        set_tv_subtitle_locked(job.reg_idx, job.line, final_vi, job.fresh, eng_tag, job.box);
       } else if (set.tr.mode == TM_TR_OFF) {
         g_sub.expires_at = 0;
       }
+      if (useful && voice(lk) && job.generation == g_regions_gen && g_set.enabled && job.speech_epoch == g_speech_epoch)
+        narrate_locked(g_set.skip_speaker ? strip_speaker_prefix(final_vi) : final_vi, job.fresh);
     }
 
     tm_log("dịch [%s|%.1fms] %.2f: %s => %s",
@@ -771,39 +914,76 @@ void* translate_worker_thread(void*) {
 }
 
 /* OCR a gray crop and join the confident lines + return tight pixel bounding box. */
-std::string ocr_text(const uint8_t* pix, int w, int h, int pitch, double min_conf, float* conf_out,
-                     SubBox* box_out = nullptr) {
-  static tm_ocr_line_t lines[32];
-  tm_ocr_timing_t t{};
-  int n = tm_ocr_run(pix, w, h, pitch, lines, 32, &t);
+/* Read the window of a region. `grew`: the line sticks out of the window, which is
+ * larger now; nothing was read. The box is in pixels of the screen. */
+std::string ocr_text(const uint8_t* pix, const SubBox& at, const SubBox& region, bool menus, Window& window, double min_conf,
+                     float* conf_out, SubBox* box_out, bool* grew) {
+  const int w = at.w, h = at.h;
+  static int box[32][4];
+  static char line[1024];
+  const double t0 = now_ms();
+  /* Wide windows are searched as finely as a region of the usual size. */
+  const int n = tm_ocr_find(pix, w, h, w, std::max(640, w / 2), box, 32);
+  const double t1 = now_ms();
+  std::vector<SubBox> all;
+  for (int i = 0; i < n; i++) {
+    const int x0 = std::max(0, box[i][0]), y0 = std::max(0, box[i][1]);
+    all.push_back({at.x + x0, at.y + y0, std::min(w, box[i][2]) - x0, std::min(h, box[i][3]) - y0});
+  }
+  std::vector<bool> in = Window::belong(region, all);
+  Window::only_middle(all, in);
+  if (!menus) Window::not_right(region, all, in);
+  *grew = window.grow(region, all, in);
   std::string text;
   double cs = 0;
   int cn = 0;
-  int bx0 = w, by0 = h, bx1 = 0, by1 = 0;
-  for (int i = 0; i < n; i++) {
-    if (lines[i].conf < min_conf || !lines[i].text[0]) continue;
+  int bx0 = TM_W, by0 = TM_H, bx1 = 0, by1 = 0, rows = 0, low = -1;
+  for (size_t i = 0; i < all.size() && !*grew; i++) {
+    const SubBox& b = all[i];
+    if (!in[i] || window.cut(region, b)) continue;
+    const float conf = tm_ocr_read(pix + (size_t)(b.y - at.y) * w + (b.x - at.x), b.w, b.h, w, line, sizeof line);
+    if (conf < min_conf || !line[0]) continue;
     if (!text.empty()) text += ' ';
-    text += lines[i].text;
-    cs += lines[i].conf;
+    text += line;
+    cs += conf;
     cn++;
-    bx0 = std::min(bx0, std::max(0, lines[i].x0));
-    by0 = std::min(by0, std::max(0, lines[i].y0));
-    bx1 = std::max(bx1, std::min(w, lines[i].x1));
-    by1 = std::max(by1, std::min(h, lines[i].y1));
+    bx0 = std::min(bx0, b.x);
+    by0 = std::min(by0, b.y);
+    bx1 = std::max(bx1, b.x + b.w);
+    by1 = std::max(by1, b.y + b.h);
+    const int mid = b.y + b.h / 2;
+    if (mid > low) { ++rows; low = b.y + b.h; }
   }
-  {
+  if (n >= 0) {
     std::lock_guard<std::mutex> g(g_mu);
-    if (n >= 0) { g_det_ms = t.det_ms; g_rec_ms = t.rec_ms; }
+    g_det_ms = (float)(t1 - t0);
+    if (!*grew) g_rec_ms = (float)(now_ms() - t1);
   }
-  if (conf_out) *conf_out = cn ? (float)(cs / cn) : 0.0f;
-  if (box_out) {
-    if (cn > 0 && bx1 > bx0 && by1 > by0) {
-      *box_out = SubBox{bx0, by0, bx1 - bx0, by1 - by0};
-    } else {
-      *box_out = SubBox{0, 0, 0, 0};
-    }
-  }
+  *conf_out = cn ? (float)(cs / cn) : 0.0f;
+  *box_out = cn ? SubBox{bx0, by0, bx1 - bx0, by1 - by0, rows} : SubBox{0, 0, 0, 0};
   return text;
+}
+
+/* Subtitles outside the region, in a copy of the lower half of the screen. */
+bool find_subtitle(const uint8_t* pix, const SubBox& window, Scout& scout, SubBox* home) {
+  static int box[40][4];
+  const int n = tm_ocr_find(pix, Scout::w, Scout::h, Scout::w, 640, box, 40);
+  for (int i = 0; i < n; i++) {
+    const SubBox b{Scout::x + box[i][0], Scout::y + box[i][1], box[i][2] - box[i][0], box[i][3] - box[i][1]};
+    const int mid = b.y + b.h / 2;
+    if (!Scout::place(b) || (mid >= window.y && mid < window.y + window.h)) continue;
+    std::string text;
+    float conf = 0;
+    int letters = 0;
+    for (const auto& l : tm_ocr_read_box(pix, Scout::w, box[i][0], box[i][1], box[i][2], box[i][3])) {
+      if (!text.empty()) text += ' ';
+      text += l.text;
+      conf += l.conf * l.text.size();
+      letters += (int)l.text.size();
+    }
+    if (letters && scout.sure(b, text, conf / letters, now_ms())) { *home = Scout::home(b); return true; }
+  }
+  return false;
 }
 
 /* What the engine is doing, in the order a player would care about. */
@@ -829,7 +1009,8 @@ void announce_ready() {
   const std::string stage = stage_locked(trs);
   if (stage != "ready" && stage != "no_ai" && stage != "no_ocr") return;
   g_ready_pending = false;
-  notify_locked(stage == "ready" ? (g_set.tr.mode ? "ready" : "ready_vi") : stage == "no_ai" ? "no_ai" : "no_ocr",
+  const bool nothing = g_set.tr.mode == TM_TR_OFFLINE_ONLY && !trs.active_viethoa_lines;
+  notify_locked(stage == "ready" ? (nothing ? "ai_off" : g_set.tr.mode ? "ready" : "ready_vi") : stage == "no_ai" ? "no_ai" : "no_ocr",
                 trs.active_viethoa_lines, trs.active_cache_lines);
 }
 
@@ -839,9 +1020,12 @@ void* watch_thread(void*) {
   unsigned gen = 0;
   double next_title = 0;
   LiveGate gate;
+  Scout scout;
+  std::vector<uint8_t> lower;
+  double last_text = 0;
   int title_misses = 0;
   useconds_t grab_wait = 500000;
-  tm_thread_background();
+  tm_thread_priority(TM_READ_PRIORITY);
   while (!g_quit) {
     double t0 = now_ms();
 
@@ -855,6 +1039,8 @@ void* watch_thread(void*) {
       else if (!g_title.empty() && ++title_misses < 3) title = g_title;
       if (title != g_title) {
         gate.reset(t0);
+        scout.reset();
+        last_text = t0;
         grab_wait = 500000;
         tm_log("game: '%s' -> '%s'", g_title.c_str(), title.c_str());
         g_title = title;
@@ -897,17 +1083,28 @@ void* watch_thread(void*) {
     }
     bool any = false;
     int y0 = TM_H, y1 = 0;
-    for (const Region& r : regs)
-      if (r.on) { any = true; y0 = std::min(y0, r.y); y1 = std::max(y1, r.y + r.h); }
+    std::vector<SubBox> wins(regs.size());
+    for (size_t i = 0; i < regs.size(); i++) {
+      if (!regs[i].on) continue;
+      wins[i] = rt[i].window.of({regs[i].x, regs[i].y, regs[i].w, regs[i].h});
+      any = true;
+      y0 = std::min(y0, wins[i].y);
+      y1 = std::max(y1, wins[i].y + wins[i].h);
+    }
     if (!working || !any || !tm_ocr_ready() || g_title.empty() || !gate.settled(t0)) {
+      tm_first_run_stop();
       usleep(200000);
       continue;
     }
+
+    const bool search = gate.live && regs.size() == 1 && regs[0].floats && scout.due(t0, last_text);
+    if (search) { y0 = std::min(y0, Scout::y); y1 = std::max(y1, Scout::y + Scout::h); }
 
     /* grab + PSTranslate SamePicture check under capture lock */
     std::vector<int> todo_ocr;
     std::vector<int> todo_reuse;
     crops.resize(regs.size());
+    if (!gate.live) tm_first_run("tìm hình của game");
     tm_cap_lock();
     if (tm_cap_grab_rows(y0, y1) != 0) {
       tm_cap_unlock();
@@ -930,14 +1127,18 @@ void* watch_thread(void*) {
       usleep(100000);
       continue;
     }
+    g_first_run.live(t0);
     const uint8_t* luma = tm_cap_luma();
     std::vector<uint8_t> cur_sig;
     for (size_t i = 0; i < regs.size(); i++) {
       if (!regs[i].on) continue;
       Runtime& R = rt[i];
       int luma_range = 0;
-      take_region_sig(luma, regs[i], cur_sig, &luma_range);
-      auto action = sample_action(R.have_ocr, same_picture(R.last_sig, cur_sig),
+      const SubBox& win = wins[i];
+      take_region_sig(luma, win, cur_sig, &luma_range);
+      const bool same = same_picture(R.last_sig, cur_sig) ||
+                        (R.spoken && !R.last_ocr_text.empty() && letters_stay(R.last_sig, cur_sig, win, R.last_box));
+      auto action = sample_action(R.have_ocr, same,
                                   tm_tts_synthesizing(), t0 - R.last_ocr_at, R.ocr_cost_ms);
       if (action == Sample::Wait) continue;
       if (action == Sample::Reuse) {
@@ -949,13 +1150,17 @@ void* watch_thread(void*) {
         if (luma_range < 24) {
           crops[i].clear();  /* completely flat region: skip OCR (0 ms!) */
         } else {
-          crops[i].resize((size_t)regs[i].w * regs[i].h);
-          for (int y = 0; y < regs[i].h; y++)
-            memcpy(&crops[i][(size_t)y * regs[i].w],
-                   luma + (size_t)(regs[i].y + y) * TM_PITCH + regs[i].x, (size_t)regs[i].w);
+          crops[i].resize((size_t)win.w * win.h);
+          for (int y = 0; y < win.h; y++)
+            memcpy(&crops[i][(size_t)y * win.w], luma + (size_t)(win.y + y) * TM_PITCH + win.x, (size_t)win.w);
         }
         todo_ocr.push_back((int)i);
       }
+    }
+    if (search) {
+      lower.resize((size_t)Scout::w * Scout::h);
+      for (int y = 0; y < Scout::h; y++)
+        memcpy(&lower[(size_t)y * Scout::w], luma + (size_t)(Scout::y + y) * TM_PITCH + Scout::x, Scout::w);
     }
     tm_cap_unlock();
 
@@ -975,7 +1180,8 @@ void* watch_thread(void*) {
        * when translation is ON, short English menu/HUD items like "NEW STORY", "CONTINUE" SHOULD be translated! */
       if (!text.empty() && set.tr.mode == TM_TR_OFF && looks_like_sign(text)) text.clear();
 
-      bool queued = false;
+      std::vector<std::pair<unsigned, std::string>> queued;
+      bool look_around = false, menus = false;
       {
         std::lock_guard<std::mutex> g(g_mu);
         if (gen != g_regions_gen || i >= (int)g_regions.size()) return;
@@ -984,6 +1190,9 @@ void* watch_thread(void*) {
           r.text = raw_text;
           r.conf = conf;
           r.at = now;
+          if (!raw_text.empty()) r.seen = R.last_box;
+          if (!raw_text.empty()) r.menu_at = now;
+          else if (now - r.menu_at > 1500) r.menu = false;
         }
         /* Clear expired TV subtitle promptly once screen region has been blank for >= 1.8s */
         if (raw_text.empty() && !g_sub.vi.empty() && g_sub.reg_idx == i &&
@@ -996,6 +1205,7 @@ void* watch_thread(void*) {
           std::string cleaned = set.skip_speaker ? strip_speaker_prefix(acc) : acc;
           std::string fresh = R.rolling.extract_new(cleaned, now);
           if (fresh.empty()) continue;
+          g_line_at = now;
           /* Filter 1-2 char non-word noise, while allowing valid short menu words ("Continue", "Options") */
           if (count_letter_words(fresh) == 0 || (fresh.size() < 3 && !ends_sentence(fresh)) ||
               is_lone_letter(fresh)) continue;
@@ -1004,20 +1214,49 @@ void* watch_thread(void*) {
           if (set.tr.mode != TM_TR_OFF && sure < .90f && !ends_sentence(fresh) &&
               fresh == cleaned && tm_tr_is_fragment_of_recent(fresh)) continue;
           if (set.tr.mode == TM_TR_OFF) {
-            // Vietnamese subtitles bypass the translation worker.
             g_sub.expires_at = 0;
             add_log_locked(i, fresh, "", "vi_ready", sure);
-            narrate_locked(fresh, fresh);
+            if (!speaks_locked()) continue;
+            PendingTrJob job{i, ++g_sub_ids, acc, fresh, sure, R.last_box, gen, g_speech_epoch, true};
+            if (tm_speech::enqueue(g_jobs, std::move(job))) queued.push_back({g_sub_ids, fresh});
+            else ++g_translation_overflow;
           } else {
             SubBox sb = R.last_box;
             if (sb.w <= 0 || sb.h <= 0) sb = SubBox{r.x, r.y, r.w, r.h};
-            PendingTrJob job{i, acc, fresh, sure, sb, gen, g_speech_epoch};
-            if (tm_speech::enqueue(g_jobs, std::move(job))) queued = true;
+            PendingTrJob job{i, ++g_sub_ids, acc, fresh, sure, sb, gen, g_speech_epoch};
+            if (tm_speech::enqueue(g_jobs, std::move(job))) queued.push_back({g_sub_ids, fresh});
             else ++g_translation_overflow;
           }
         }
+        if (!R.spoken) r.line = 0;
+        else if (!queued.empty()) r.line = queued.back().first;
+        menus = g_set.menu_tr && set.tr.mode != TM_TR_OFF;
+        look_around = menus || speaks_locked();
       }
-      if (queued) g_job_cv.notify_one();
+      if (queued.empty()) return;
+      g_job_cv.notify_one();
+      const SubBox& at = R.last_box;
+      const std::array<int, 4> box{at.x, at.y, at.w, at.h};
+      if (set.tr.mode != TM_TR_OFF && set.sub_match && set.sub_enabled && at.w > 0)
+        tm_screen_measure_line(queued.back().first, box, at.rows, queued.back().second);
+
+      /* Something people say, or a row of a menu that stands in the frame? */
+      const bool label = looks_like_label(queued.back().second);
+      bool menu = false;
+      if (look_around && at.w > 0 && (label ? menus : !R.home.knows(at, now))) {
+        int others = 0;
+        const double t = now_ms();
+        menu = tm_screen_menu_open(box, &others);
+        tm_log("nhìn quanh: %d chữ khác -> %s%s, dòng %d,%d %dx%d, %.0f ms", others, menu ? "menu" : "thoại",
+               label ? " (nhãn)" : "", at.x, at.y, at.w, at.h, now_ms() - t);
+      }
+      if (!menu && !label) R.home.add(at, now_ms());
+      std::lock_guard<std::mutex> g(g_mu);
+      for (const auto& q : queued) g_verdicts.push_front({q.first, menu, !menu && !looks_like_label(q.second)});
+      while (g_verdicts.size() > 40) g_verdicts.pop_back();
+      if (gen == g_regions_gen && i < (int)g_regions.size()) g_regions[i].menu = menu && menus;
+      if (menu) g_line_at = 0;      // the menu is not kept waiting
+      g_job_cv.notify_one();
     };
 
     for (int i : todo_ocr) {
@@ -1027,13 +1266,17 @@ void* watch_thread(void*) {
       SubBox cbox;
       if (!crops[i].empty()) {
         double started = now_ms();
-        text = ocr_text(crops[i].data(), regs[i].w, regs[i].h, regs[i].w, set.min_conf, &conf, &cbox);
+        bool grew = false;
+        text = ocr_text(crops[i].data(), wins[i], {regs[i].x, regs[i].y, regs[i].w, regs[i].h}, set.menu_tr, R.window, set.min_conf,
+                        &conf, &cbox, &grew);
         R.ocr_cost_ms = .75 * R.ocr_cost_ms + .25 * (now_ms() - started);
+        if (grew) { R.have_ocr = false; continue; }
       }
       R.last_ocr_text = text;
       R.last_ocr_conf = conf;
+      if (!text.empty()) last_text = now_ms();
       if (cbox.w > 0 && cbox.h > 0) {
-        R.last_box = SubBox{regs[i].x + cbox.x, regs[i].y + cbox.y, cbox.w, cbox.h};
+        R.last_box = cbox;
       }
       feed_region(i, text, conf, true);
     }
@@ -1048,12 +1291,53 @@ void* watch_thread(void*) {
         feed_region(i, R.last_ocr_text, R.last_ocr_conf, false);
     }
 
+    if (search && now_ms() - last_text >= 1500) {
+      SubBox home;
+      if (find_subtitle(lower.data(), wins[0], scout, &home)) {
+        std::lock_guard<std::mutex> g(g_mu);
+        if (gen == g_regions_gen && g_regions.size() == 1 && g_regions[0].floats && !g_editing) {
+          Region& r = g_regions[0];
+          tm_log("phụ đề nằm ở y=%d: dời khung đọc từ y=%d", home.y + home.h / 2, r.y);
+          r.x = home.x; r.y = home.y; r.w = home.w; r.h = home.h;
+          r.text.clear();
+          ++g_regions_gen;
+          save_regions_locked();
+        }
+      }
+    }
+
     /* 15 looks per second still catch every subtitle on the base console. */
     int hz = std::max(2, std::min(set.hz, g_is_pro ? 30 : 15));
     double spent = now_ms() - t0, period = 1000.0 / hz;
     if (spent < period) usleep((useconds_t)((period - spent) * 1000));
   }
   return nullptr;
+}
+
+/* What the screen reader should do now. */
+TmScreenAsk ask_screen() {
+  TmScreenAsk a;
+  std::lock_guard<std::mutex> g(g_mu);
+  const double now = now_ms();
+  if (!working_locked() || !g_live || g_title.empty() || !g_set.tr.mode || !tm_ocr_ready()) return a;
+  a.menus = g_set.menu_tr && !g_editing;
+  a.busy = !g_jobs.empty() || now - g_line_at < 1800;
+  a.game = g_title;
+  a.tr = g_set.tr;
+  a.min_conf = (float)g_set.min_conf;
+  for (const Region& r : g_regions) {
+    if (!r.on) continue;
+    if (r.menu) { ++a.lent; continue; }
+    a.skip.push_back({r.x, r.y, r.w, r.h});
+    if (r.seen.w && now - r.at < 30000) a.skip.push_back({r.seen.x - 8, r.seen.y - 8, r.seen.w + 16, r.seen.h + 16});
+  }
+  if (g_set.sub_match && g_set.sub_enabled && g_sub.there && now < g_sub.expires_at && g_sub.box.w > 0) {
+    a.line = g_sub.id;
+    a.box = {g_sub.box.x, g_sub.box.y, g_sub.box.w, g_sub.box.h};
+    a.rows = std::max(1, g_sub.box.rows);
+    a.words = g_sub.src;
+  }
+  return a;
 }
 
 /* ------------------------------------------------------------- HTTP */
@@ -1241,12 +1525,16 @@ std::string state_json() {
            ",\"settings\":{\"voice\":\"%s\",\"speed\":%.2f,\"volume\":%d,\"min_conf\":%.2f,"
            "\"stable_ms\":%d,\"hz\":%d,\"skip_speaker\":%s,\"tts_enabled\":%s,"
            "\"sub_enabled\":%s,\"sub_cover\":%s,\"sub_show_src\":%s,"
-           "\"sub_size\":%d,\"sub_y\":%d,\"sub_bg\":%d,\"sub_color\":\"%s\"}",
+           "\"sub_size\":%d,\"sub_y\":%d,\"sub_bg\":%d,\"sub_match\":%s,\"menu_tr\":%s,\"sub_color\":\"%s\"}",
            json_esc(g_set.voice).c_str(), g_set.speed, g_set.volume, g_set.min_conf,
            g_set.stable_ms, g_set.hz, g_set.skip_speaker ? "true" : "false",
            g_set.tts_enabled ? "true" : "false", g_set.sub_enabled ? "true" : "false",
            g_set.sub_cover ? "true" : "false", g_set.sub_show_src ? "true" : "false",
-           g_set.sub_size, g_set.sub_y, g_set.sub_bg, json_esc(g_set.sub_color).c_str());
+           g_set.sub_size, g_set.sub_y, g_set.sub_bg, g_set.sub_match ? "true" : "false",
+           g_set.menu_tr ? "true" : "false", json_esc(g_set.sub_color).c_str());
+  o += b;
+  o += ",\"screen\":" + tm_screen_json();
+  b[0] = 0;
   o += b;
   snprintf(b, sizeof b,
            ",\"translate\":{\"local_only\":true,\"provider\":\"local\",\"mode\":%d,\"tr_style\":%d,"
@@ -1314,11 +1602,11 @@ std::string menu_txt() {
   char b[512];
   snprintf(b, sizeof b,
            "v1\nversion=" TM_VERSION "\nmode=%s\nai=%d\nstyle=%d\nsub_cover=%d\nsub_src=%d\n"
-           "sub_size=%d\nsub_bg=%d\nvolume=%d\nspeed=%d\nnames=%d\nframe=%d\nstage=%s\n"
+           "sub_size=%d\nsub_bg=%d\nsub_match=%d\nmenu_tr=%d\nvolume=%d\nspeed=%d\nnames=%d\nframe=%d\nstage=%s\n"
            "lines=%d\nsaved=%d|%d|%d\nsettings_saved=%d\n",
            tm_mode::names[tm_mode::current(switches_locked())], g_set.tr_mode_on == TM_TR_HYBRID ? 1 : 0,
            g_set.tr.style, g_set.sub_cover ? 1 : 0, g_set.sub_show_src ? 1 : 0, g_set.sub_size,
-           g_set.sub_bg, g_set.volume, (int)std::lround(g_set.speed * 100), g_set.skip_speaker ? 0 : 1,
+           g_set.sub_bg, g_set.sub_match ? 1 : 0, g_set.menu_tr ? 1 : 0, g_set.volume, (int)std::lround(g_set.speed * 100), g_set.skip_speaker ? 0 : 1,
            g_set.debug ? 1 : 0, stage_locked(trs), trs.active_viethoa_lines, trs.active_cache_lines,
            trs.saved_age_ms, trs.save_failed ? 1 : 0, g_settings_saved ? 1 : 0);
   std::string o = b;
@@ -1354,6 +1642,14 @@ std::string overlay_txt() {
   }
   snprintf(b, sizeof b, "sub_box=%d|%d|%d|%d\n", rx, ry, rw, rh);
   o += b;
+  unsigned screen = 0;
+  tm_screen_txt(&screen);
+  o += "screen=" + std::to_string(screen) + "\n";
+  if (g_set.sub_match) {
+    std::string look;
+    if (sub_active && g_sub.there && (look = tm_screen_line_look(g_sub.id)).empty()) look = "?";
+    o += "sub_look=" + std::to_string(g_sub.id) + "|" + std::to_string(g_sub.box.rows) + "|" + look + "\n";
+  }
   o += std::string("sub_text=") + (sub_active ? "1|" : "0|") +
        clean_field(g_sub.source) + "|" +
        clean_field(sub_active ? g_sub.vi : "") + "|" +
@@ -1435,6 +1731,7 @@ void handle(int fd) {
   if (path == "/api/tm/state") { reply_json(fd, state_json()); return; }
   if (path == "/api/tm/overlay.txt") { reply(fd, 200, "text/plain; charset=utf-8", overlay_txt()); return; }
 
+  if (path == "/api/tm/screen.txt") { reply(fd, 200, "text/plain; charset=utf-8", tm_screen_txt(nullptr)); return; }
   if (path == "/api/tm/menu") { reply(fd, 200, "text/plain; charset=utf-8", menu_txt()); return; }
   if (path == "/api/tm/saved") { reply_json(fd, tm_tr_saved_json()); return; }
   if (path == "/api/tm/saved/clear") {
@@ -1512,7 +1809,7 @@ void handle(int fd) {
     }
     if (res.ok && show_tv && !res.text.empty()) {
       std::lock_guard<std::mutex> g(g_mu);
-      set_tv_subtitle_locked(0, res.text, text, res.source);
+      set_tv_subtitle_locked(0, ++g_sub_ids, res.text, text, res.source);
     }
     if (res.ok && speak && tm_tts_ready() && !res.text.empty()) {
       tm_tts_say(res.text.c_str(), set.voice.c_str(), (float)set.speed, set.volume, 1);
@@ -1564,7 +1861,7 @@ void handle(int fd) {
     /* Only the fields in the request change, so two screens that are open at
      * the same time never undo each other. */
     std::string title, catalog, mode;
-    bool cat_changed = false, saved = false;
+    bool cat_changed = false, saved = false, ai_went = false;
     {
       std::lock_guard<std::mutex> g(g_mu);
       bool bv;
@@ -1576,6 +1873,8 @@ void handle(int fd) {
       if (json_bool(b, "skip_speaker", &bv)) g_set.skip_speaker = bv;
       if (json_bool(b, "sub_cover", &bv)) g_set.sub_cover = bv;
       if (json_bool(b, "sub_show_src", &bv)) g_set.sub_show_src = bv;
+      if (json_bool(b, "sub_match", &bv)) g_set.sub_match = bv;
+      if (json_bool(b, "menu_tr", &bv)) g_set.menu_tr = bv;
       if (json_num(b, "sub_size", &d)) g_set.sub_size = std::max(18, std::min((int)d, 58));
       if (json_num(b, "sub_y", &d)) g_set.sub_y = std::max(100, std::min((int)d, 1040));
       if (json_num(b, "sub_bg", &d)) g_set.sub_bg = std::max(0, std::min((int)d, 100));
@@ -1632,6 +1931,8 @@ void handle(int fd) {
       if (cat_changed || old.enabled != g_set.enabled || old.tts_enabled != g_set.tts_enabled ||
           old.tr.mode != g_set.tr.mode || old.tr.style != g_set.tr.style ||
           old.tr.extra_prompt != g_set.tr.extra_prompt) reset_dialogue_locked();
+      ai_went = old.tr.mode == TM_TR_HYBRID && g_set.tr.mode == TM_TR_OFFLINE_ONLY;
+      if (old.tr.mode != g_set.tr.mode) tm_log("chế độ dịch: %d -> %d", old.tr.mode, g_set.tr.mode);
       title = g_title;
       catalog = g_set.tr.catalog_id;
       mode = tm_mode::names[tm_mode::current(switches_locked())];
@@ -1650,6 +1951,12 @@ void handle(int fd) {
       g_job_cv.notify_one();
     }
     if (cat_changed) tm_tr_set_active_game(title, catalog);
+    /* Without the AI and without ready-made lines nothing new gets translated:
+     * say so, it looks like a fault otherwise. */
+    if (ai_went && !title.empty() && !tm_tr_stats().active_viethoa_lines) {
+      std::lock_guard<std::mutex> g(g_mu);
+      notify_locked("ai_off");
+    }
     reply_json(fd, "{\"ok\":true,\"saved\":" + std::string(saved ? "true" : "false") +
                    ",\"play_mode\":\"" + mode + "\"}");
     return;
@@ -1791,6 +2098,7 @@ void handle(int fd) {
           id < (int)g_regions.size()) {
         Region& r = g_regions[id];
         r.x = x; r.y = y; r.w = w; r.h = h;
+        r.floats = false;
         clamp_region(r);
         reset_dialogue_locked();
         save_regions_locked();
@@ -1825,6 +2133,7 @@ void handle(int fd) {
     if (g_server_fd >= 0) { close(g_server_fd); g_server_fd = -1; }
     close(fd);
     tm_log("engine thoát (theo yêu cầu)");
+    tm_first_run_end();
     _exit(0);
   }
   if (path == "/" || path == "/index.html") {
@@ -2019,48 +2328,18 @@ extern "C" void tm_service_ask_old_to_quit(void) {
     close(c);
   }
   for (int i = 0; i < 15 && port_open(); i++) usleep(100000);
-  if (port_open()) {
-    pid_t me = getpid();
-    pid_t old_pid = 0;
-    if (FILE* f = fopen(TM_ROOT "/engine.pid", "r")) {
-      int p = 0;
-      if (fscanf(f, "%d", &p) == 1 && p > 1 && p != me) old_pid = (pid_t)p;
-      fclose(f);
-    }
-    if (!old_pid) {
-      if (FILE* f = fopen(TM_ROOT "/engine.log", "r")) {
-        std::vector<pid_t> pids;
-        char line[512];
-        while (fgets(line, sizeof line, f)) {
-          const char* p = strstr(line, "pid ");
-          if (p) {
-            int v = atoi(p + 4);
-            if (v > 1 && v != me) pids.push_back((pid_t)v);
-          }
-        }
-        fclose(f);
-        for (int k = (int)pids.size() - 1; k >= 0 && k >= (int)pids.size() - 6 && port_open(); k--) {
-          tm_log("kill old engine pid %d", (int)pids[k]);
-          kill(pids[k], SIGKILL);
-          for (int i = 0; i < 10 && port_open(); i++) usleep(100000);
-        }
-      }
-    }
-    if (old_pid > 1) {
-      tm_log("kill old engine pid %d", (int)old_pid);
-      kill(old_pid, SIGKILL);
-      for (int i = 0; i < 20 && port_open(); i++) usleep(100000);
-    }
+  const pid_t old_pid = port_open() ? psvh_pid_saved() : 0;
+  if (old_pid > 1 && old_pid != getpid()) {
+    tm_log("kill old engine pid %d", (int)old_pid);
+    kill(old_pid, SIGKILL);
+    for (int i = 0; i < 20 && port_open(); i++) usleep(100000);
   }
 }
 
 extern "C" int tm_service_start(void) {
   mkdir(TM_ROOT, 0777);
   mkdir(TM_ROOT "/profiles", 0777);
-  if (FILE* f = fopen(TM_ROOT "/engine.pid", "w")) {
-    fprintf(f, "%d\n", (int)getpid());
-    fclose(f);
-  }
+  unlink(TM_ROOT "/engine.pid");   /* up to beta 2: survived a restart and then named another process */
   tm_tr_init(TM_ROOT "/viethoa", TM_ROOT "/cache");
   {
     std::lock_guard<std::mutex> g(g_mu);
@@ -2081,23 +2360,6 @@ extern "C" int tm_service_start(void) {
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   if (bind(fd, (struct sockaddr*)&a, sizeof a) != 0) {
     if (errno == EADDRINUSE) {
-      pid_t me = getpid();
-      if (FILE* f = fopen(TM_ROOT "/engine.log", "r")) {
-        std::vector<pid_t> pids;
-        char line[512];
-        while (fgets(line, sizeof line, f)) {
-          const char* p = strstr(line, "pid ");
-          if (p) {
-            int v = atoi(p + 4);
-            if (v > 1 && v != me) pids.push_back((pid_t)v);
-          }
-        }
-        fclose(f);
-        for (int k = (int)pids.size() - 1; k >= 0 && k >= (int)pids.size() - 8; k--) {
-          tm_log("bind EADDRINUSE: kill old pid %d", (int)pids[k]);
-          kill(pids[k], SIGKILL);
-        }
-      }
       for (int i = 0; i < 20; i++) {
         usleep(150000);
         if (bind(fd, (struct sockaddr*)&a, sizeof a) == 0) goto bound;
@@ -2114,6 +2376,7 @@ bound:
     return -1;
   }
   g_server_fd = fd;
+  psvh_pid_save(getpid());
   pthread_t t;
   pthread_attr_t at;
   pthread_attr_init(&at);
@@ -2126,6 +2389,7 @@ bound:
   pthread_detach(t);
   pthread_create(&t, &at, translate_worker_thread, nullptr);
   pthread_detach(t);
+  tm_screen_start(ask_screen);
   pthread_attr_destroy(&at);
   tm_log("engine " TM_VERSION " nghe cổng %d", TM_PORT);
   return 0;

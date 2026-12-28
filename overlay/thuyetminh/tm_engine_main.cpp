@@ -37,8 +37,7 @@ static void boot_mark(const char* what) {
 }
 
 __attribute__((constructor(101))) static void early_mark() {
-  int fd = open("/data/thuyetminh/boot.txt", O_WRONLY | O_CREAT | O_TRUNC, 0666);
-  if (fd >= 0) close(fd);
+  rename("/data/thuyetminh/boot.txt", "/data/thuyetminh/boot.old.txt");
   boot_mark("1 loaded (before static init)");
 }
 
@@ -75,6 +74,13 @@ static void crash_handler(int sig, siginfo_t* si, void* uctx) {
     fsync(fd);
     close(fd);
   }
+  /* The engine fell over, not the console: close the note of the first run. */
+  static const char note[] = "build=?\nstate=crash\nstage=\n";
+  fd = open("/data/thuyetminh/start.txt", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  if (fd >= 0) {
+    write(fd, note, sizeof note - 1);
+    close(fd);
+  }
   klog_printf("[thuyetminh] %s", msg);
   _exit(128 + sig);
 }
@@ -94,7 +100,9 @@ int main() {
   boot_mark("2 main");
   jailbreak_self();
   boot_mark("3 jailbreak ok");
-  tm_log("==== Thuyet Minh engine " TM_VERSION " pid %d ====", (int)getpid());
+  const uint32_t fw = kernel_get_fw_version();
+  tm_log("==== Thuyet Minh engine " TM_VERSION " " PSVH_BUILD " fw %x.%02x pid %d ====", fw >> 24, (fw >> 16) & 0xff,
+         (int)getpid());
   tm_service_ask_old_to_quit();
   if (tm_service_start() != 0) {
     tm_notify("PSVietHoa: không mở được cổng 8390. Khởi động lại PS5 rồi nạp lại.");
@@ -104,6 +112,7 @@ int main() {
   boot_mark("4 service up");
   while (tm_service_alive()) sleep(1);
   tm_log("engine thoát");
+  tm_first_run_end();
   boot_mark("5 exit");
   _exit(0);
 }

@@ -262,7 +262,7 @@ static const char* hud_option(int row, char* buf, size_t size) {
 
 /* What happens to the dialogue is one choice on the first page (HUB_MODE). The
  * two pages below only hold the details of the translation and the voice. */
-enum { TR_ROW_AI, TR_ROW_STYLE, TR_ROW_SAVED, TR_ROW_COVER, TR_ROW_BACK, TR_ROW_SIZE, TR_ROW_SRC, TR_ROW_FRAME, TR_ROWS };
+enum { TR_ROW_AI, TR_ROW_MENU, TR_ROW_STYLE, TR_ROW_SAVED, TR_ROW_COVER, TR_ROW_BACK, TR_ROW_SIZE, TR_ROW_SRC, TR_ROW_FRAME, TR_ROWS };
 enum { TM_ROW_VOICE, TM_ROW_VOLUME, TM_ROW_SPEED, TM_ROW_NAMES, TM_ROW_TRY, TM_ROWS };
 
 static const char* const k_tr_styles[4] = {"Tự nhiên", "Cha / con", "Ta / ngươi", "Tôi / bạn"};
@@ -346,10 +346,13 @@ static bool tm_tv_refresh() {
     next.quiet = next.answers ? 0 : s_tm.quiet < 60 ? s_tm.quiet + 1 : 60;
     if (next.answers) {
         next.wanted = true;
+        next.crashed = false;
     } else {
         char buf[512];
-        if (psvh_cheat_call("TMSTAT\n", buf, sizeof(buf)) > 0)
+        if (psvh_cheat_call("TMSTAT\n", buf, sizeof(buf)) > 0) {
             next.wanted = strstr(buf, "\"mode\":true") != nullptr;
+            next.crashed = strstr(buf, "\"crashed\":true") != nullptr;
+        }
         if (!next.wanted) next.mode = tm_menu::MODE_OFF;
     }
     // Keep showing what was just picked until the engine has it.
@@ -1525,6 +1528,10 @@ static void redraw(MonoDomain* domain, MonoClass* panel_class,
                 put_name(label_class, domain, r, PSVH_T("AI dịch câu chưa có sẵn", "AI for other lines"), sel);
                 state = s_tm.ai ? PSVH_T("Bật", "On") : PSVH_T("Tắt", "Off");
                 stone = s_tm.ai ? 1 : 0;
+            } else if (i == TR_ROW_MENU) {
+                put_name(label_class, domain, r, PSVH_T("Dịch cả menu của game", "Translate game menus"), sel);
+                state = s_tm.menu_tr ? PSVH_T("Bật", "On") : PSVH_T("Tắt", "Off");
+                stone = s_tm.menu_tr ? 1 : 0;
             } else if (i == TR_ROW_STYLE) {
                 put_name(label_class, domain, r, PSVH_T("Cách xưng hô", "Forms of address"), sel);
                 snprintf(buf, sizeof(buf), "‹ %s ›", PSVH_T(k_tr_styles[s_tm.style], k_tr_styles_en[s_tm.style]));
@@ -1539,18 +1546,21 @@ static void redraw(MonoDomain* domain, MonoClass* panel_class,
                 stone = s_tm.saved ? 1 : 0;
             } else if (i == TR_ROW_COVER) {
                 put_name(label_class, domain, r, PSVH_T("Vị trí", "Position"), sel);
-                state = s_tm.sub_cover ? PSVH_T("‹ Đè lên chữ gốc ›", "‹ Over the original ›")
-                                       : PSVH_T("‹ Cuối màn hình ›", "‹ Bottom of screen ›");
+                const tm_menu::Text& where = tm_menu::place_names[tm_menu::place(s_tm)];
+                snprintf(buf, sizeof(buf), "‹ %s ›", PSVH_T(where.vi, where.en));
+                state = buf;
                 stone = 1;
             } else if (i == TR_ROW_BACK) {
                 put_name(label_class, domain, r, PSVH_T("Nền phụ đề", "Background"), sel);
-                state = s_tm.sub_bg >= 90 ? PSVH_T("‹ Đen kịt ›", "‹ Solid black ›")
+                state = s_tm.sub_match ? PSVH_T("Theo game", "Like the game")
+                      : s_tm.sub_bg >= 90 ? PSVH_T("‹ Đen kịt ›", "‹ Solid black ›")
                       : s_tm.sub_bg >= 20 ? PSVH_T("‹ Đen mờ ›", "‹ See-through ›")
                                           : PSVH_T("‹ Không nền ›", "‹ None ›");
                 stone = 1;
             } else if (i == TR_ROW_SIZE) {
                 put_name(label_class, domain, r, PSVH_T("Cỡ chữ", "Text size"), sel);
-                snprintf(buf, sizeof(buf), "‹ %d ›", s_tm.sub_size);
+                if (s_tm.sub_match) snprintf(buf, sizeof(buf), "%s", PSVH_T("Theo game", "Like the game"));
+                else snprintf(buf, sizeof(buf), "‹ %d ›", s_tm.sub_size);
                 state = buf;
                 stone = 1;
             } else if (i == TR_ROW_SRC) {
@@ -1717,9 +1727,10 @@ static void redraw(MonoDomain* domain, MonoClass* panel_class,
     } else if (tr) {
         const char* help[TR_ROWS] = {
             PSVH_T("Bật: AI trên PS5 dịch mọi câu, không cần mạng.\nTắt: chỉ hiện những câu đã có sẵn hoặc đã lưu.", "On: the PS5 translates every line, no network needed.\nOff: only built-in and saved lines."),
+            PSVH_T("Bật: chữ trong menu, bảng đồ, nhiệm vụ hiện tiếng Việt\nngay tại chỗ. Lần đầu mở mỗi trang cần chờ vài giây.", "On: menus, items and quests turn Vietnamese in place.\nThe first visit of a page takes a few seconds."),
             PSVH_T("Cách các nhân vật gọi nhau trong câu AI dịch.", "How people address each other in AI translations."),
             PSVH_T("AI lưu câu đã dịch để lần sau hiện ngay, kể cả khi\nkhông có mạng. Dịch sai thì bấm × để xóa, AI dịch lại.", "Saved lines appear at once next time, without a network.\nPress × to delete them and translate again."),
-            PSVH_T("Che chữ gốc của game hoặc đặt ở cuối màn hình.", "Cover the game's own text or use the bottom of the screen."),
+            PSVH_T("Như chữ của game: thay đúng chỗ câu gốc, cùng màu và\ncỡ chữ. Hai kiểu kia dùng nền và cỡ chữ bạn chọn.", "Like the game: replaces the line in its place, with its\ncolour and size. The others use your background and size."),
             PSVH_T("Đen kịt che hẳn chữ gốc và dễ đọc nhất.", "Solid black hides the original and reads best."),
             PSVH_T("Bấm ← → để đổi cỡ chữ phụ đề.", "Press ← → to change the subtitle size."),
             PSVH_T("Thêm câu gốc phía trên bản dịch, hợp khi học tiếng.", "Adds the original above the translation, good for learning."),
@@ -2023,14 +2034,20 @@ bool psvh_cheat_menu_tick(MonoDomain* domain, MonoClass* widget_class,
             case TR_ROW_AI: flip("ai_on", s_tm.ai); break;
             case TR_ROW_STYLE: snprintf(field, sizeof(field), "\"tr_style\":%d", (s_tm.style + delta + 4) % 4); break;
             case TR_ROW_SAVED: if (confirm) { tm_tv_clear_saved(); dirty = true; } break;
-            case TR_ROW_COVER: flip("sub_cover", s_tm.sub_cover); break;
+            case TR_ROW_MENU: flip("menu_tr", s_tm.menu_tr); break;
+            case TR_ROW_COVER:
+                snprintf(field, sizeof(field), "%s",
+                         tm_menu::place_fields[(tm_menu::place(s_tm) + delta + tm_menu::PLACES) % tm_menu::PLACES]);
+                break;
             case TR_ROW_BACK: {
+                if (s_tm.sub_match) break;
                 const int now = s_tm.sub_bg >= 90 ? 0 : s_tm.sub_bg >= 20 ? 1 : 2;
                 static const int levels[3] = {100, 60, 0};
                 snprintf(field, sizeof(field), "\"sub_bg\":%d", levels[(now + delta + 3) % 3]);
                 break;
             }
             case TR_ROW_SIZE: {
+                if (s_tm.sub_match) break;
                 const int at = sub_size_index() + delta;
                 if (at >= 0 && at < 6) snprintf(field, sizeof(field), "\"sub_size\":%d", k_sub_sizes[at]);
                 break;

@@ -7,6 +7,10 @@
 #include "psvh_tile.h"
 #include "psvh_tm_assets.h"
 #include "../common/log.h"
+#include "../common/psvh_data_check.h"
+#include "../common/psvh_pid.h"
+#include "../common/psvh_start_guard.h"
+#include "../common/psvh_version.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -26,44 +30,42 @@
 #define ELFLDR_PORT    9021
 #define TM_MODE_FILE   PSVH_TM_ROOT "/service_mode.txt"
 
-/* What the engine needs.  `need` = engine cannot work without it. */
-static const struct {
-  const char *path;
-  const char *what;
-  int need;
-} k_files[] = {
-  {PSVH_TM_ROOT "/tm_engine.elf", "tm_engine.elf", 1},
-  {PSVH_TM_ROOT "/models/ocr/det.ort", "models/ocr/det.ort", 1},
-  {PSVH_TM_ROOT "/models/ocr/rec.ort", "models/ocr/rec.ort", 1},
-  {PSVH_TM_ROOT "/models/tts/kokoro_vi_lite.ort", "models/tts/kokoro_vi_lite.ort", 0},
-  {PSVH_TM_ROOT "/models/tts/trada_enc.ort", "models/tts/trada_enc.ort", 0},
-  {PSVH_TM_ROOT "/models/tts/piper_csa.ort", "models/tts/piper_csa.ort", 0},
-};
-
-int psvh_tm_get_mode(void) {
+/* "1", "0", or "0 crash" while it is off because of the last run. */
+static void read_mode(char (*b)[16]) {
+  memset(*b, 0, sizeof *b);
   int fd = open(TM_MODE_FILE, O_RDONLY);
-  if (fd < 0) return 1; /* default ON */
-  char b[16] = {0};
-  ssize_t r = read(fd, b, sizeof(b) - 1);
+  if (fd < 0) return;
+  (void)!read(fd, *b, sizeof *b - 1);
   close(fd);
-  if (r <= 0) return 1;
-  return b[0] != '0';
 }
 
-void psvh_tm_set_mode(int on) {
+static void write_mode(const char *text) {
   int fd = open(TM_MODE_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0666);
   if (fd < 0) return;
-  const char *s = on ? "1\n" : "0\n";
-  (void)!write(fd, s, 2);
+  (void)!write(fd, text, strlen(text));
   close(fd);
 }
 
-static int file_ok(const char *p) {
-  struct stat st;
-  return stat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+int psvh_tm_get_mode(void) {
+  char b[16];
+  read_mode(&b);
+  return b[0] != '0'; /* default ON */
 }
 
-static int engine_listening(void) {
+void psvh_tm_set_mode(int on) { write_mode(on ? "1\n" : "0\n"); }
+
+void psvh_tm_off_after_crash(void) {
+  if (psvh_tm_get_mode()) write_mode("0 crash\n");
+}
+
+static int off_after_crash(void) {
+  char b[16];
+  read_mode(&b);
+  return !strncmp(b, "0 crash", 7);
+}
+
+/* The start of the engine's answer, or 0 bytes. */
+static int engine_get(const char *path, char *buf, size_t size) {
   int c = socket(AF_INET, SOCK_STREAM, 0);
   if (c < 0) return 0;
   struct timeval tv = {0, 800000};
@@ -74,36 +76,81 @@ static int engine_listening(void) {
   a.sin_family = AF_INET;
   a.sin_port = htons(PSVH_TM_PORT);
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  int ok = 0;
+  size_t got = 0;
   if (connect(c, (struct sockaddr *)&a, sizeof a) == 0) {
-    static const char req[] = "GET /api/tm/overlay.txt HTTP/1.0\r\n\r\n";
-    if (send(c, req, sizeof(req) - 1, 0) == (ssize_t)(sizeof(req) - 1)) {
-      char buf[32] = {0};
-      ssize_t rn = recv(c, buf, sizeof(buf) - 1, 0);
-      if (rn >= 12 && strncmp(buf, "HTTP/1.", 7) == 0) ok = 1;
+    char req[96];
+    const int n = snprintf(req, sizeof req, "GET %s HTTP/1.0\r\n\r\n", path);
+    if (send(c, req, (size_t)n, 0) == n) {
+      ssize_t r;
+      while (got + 1 < size && (r = recv(c, buf + got, size - 1 - got, 0)) > 0) got += (size_t)r;
     }
   }
   close(c);
-  return ok;
+  buf[got] = '\0';
+  return got >= 12 && strncmp(buf, "HTTP/1.", 7) == 0 ? (int)got : 0;
+}
+
+static int engine_listening(void) {
+  char buf[32];
+  return engine_get("/api/tm/overlay.txt", buf, sizeof buf) > 0;
+}
+
+/* The ELF and the folder are copied separately, so one of them is easily
+ * forgotten in an update. That looks like a fault of the program. */
+static void compare_versions(void) {
+  char buf[1024];
+  for (int i = 0; i < 30; i++) {
+    sleep(1);
+    if (!engine_get("/api/tm/menu", buf, sizeof buf)) continue;
+    char *v = strstr(buf, "\nversion=");
+    if (!v) return;
+    v += strlen("\nversion=");
+    v[strcspn(v, "\r\n")] = '\0';
+    if (!strcmp(v, PSVH_VERSION)) return;
+    LOG_WARN("Ban khong khop: overlay %s, engine %s", PSVH_VERSION, v);
+    notify_send(PSVH_T("PSVietHoa: hai phần không cùng bản (ELF %s, thư mục thuyetminh %s).\n"
+                       "Chép lại thư mục thuyetminh của bản mới vào /data/ rồi khởi động lại PS5.",
+                       "PSVietHoa: the two parts differ (ELF %s, thuyetminh folder %s).\n"
+                       "Copy the thuyetminh folder of the new release to /data/, then restart the PS5."),
+                PSVH_VERSION, v);
+    return;
+  }
 }
 
 int psvh_tm_check_json(char *out, size_t out_size) {
-  int n = snprintf(out, out_size, "{\"missing\":[");
-  int missing_needed = 0, first = 1;
-  for (size_t i = 0; i < sizeof k_files / sizeof *k_files; i++) {
-    if (file_ok(k_files[i].path)) continue;
-    if (k_files[i].need) missing_needed++;
-    n += snprintf(out + n, out_size > (size_t)n ? out_size - n : 0,
-                  "%s{\"file\":\"%s\",\"need\":%s}", first ? "" : ",", k_files[i].what,
-                  k_files[i].need ? "true" : "false");
-    first = 0;
-  }
-  n += snprintf(out + n, out_size > (size_t)n ? out_size - n : 0,
-                "],\"ok\":%s,\"running\":%s,\"mode\":%s,\"root\":\"" PSVH_TM_ROOT "\"}",
-                missing_needed ? "false" : "true",
-                engine_listening() ? "true" : "false",
-                psvh_tm_get_mode() ? "true" : "false");
-  return missing_needed;
+  psvh_bad_file_t bad[4];   /* the menu reads this answer into 512 bytes */
+  int needed;
+  const int count = psvh_data_check(PSVH_TM_ROOT, bad, 4, &needed);
+  size_t n = (size_t)snprintf(out, out_size,
+                              "{\"ok\":%s,\"mode\":%s,\"crashed\":%s,\"running\":%s,\"root\":\"" PSVH_TM_ROOT
+                              "\",\"missing_count\":%d,\"missing\":[",
+                              needed ? "false" : "true", psvh_tm_get_mode() ? "true" : "false",
+                              off_after_crash() ? "true" : "false", engine_listening() ? "true" : "false", count);
+  for (int i = 0; i < count && i < 4 && n < out_size; i++)
+    n += (size_t)snprintf(out + n, out_size - n, "%s{\"file\":\"%s\",\"need\":%s,\"partly\":%s}", i ? "," : "",
+                          bad[i].file, bad[i].need ? "true" : "false", bad[i].partly ? "true" : "false");
+  if (n < out_size) snprintf(out + n, out_size - n, "]}");
+  return needed;
+}
+
+/* Names the files on the TV. Returns how many of them the engine cannot do without. */
+static int tell_bad_files(void) {
+  psvh_bad_file_t bad[5];
+  int needed, n = 0;
+  const int count = psvh_data_check(PSVH_TM_ROOT, bad, 5, &needed);
+  if (!count) return 0;
+  char names[512] = "";
+  for (int i = 0; i < count && i < 5; i++)
+    n += snprintf(names + n, sizeof names - (size_t)n, "\n- %s%s", bad[i].file,
+                  bad[i].partly ? PSVH_T(" (chép dở)", " (cut off)") : "");
+  if (count > 5) snprintf(names + n, sizeof names - (size_t)n, PSVH_T("\n… và %d tệp khác", "\n… and %d more"), count - 5);
+  LOG_WARN("Du lieu chua du: %d tep, %d tep bat buoc%s", count, needed, names);
+  notify_send(needed ? PSVH_T("PSVietHoa: chưa đủ dữ liệu nên chưa bật được phần dịch. Chép lại vào /data/thuyetminh:%s",
+                              "PSVietHoa: translation cannot start, data is incomplete. Copy to /data/thuyetminh again:%s")
+                     : PSVH_T("PSVietHoa: vài tệp chưa chép đủ. Chép lại vào /data/thuyetminh:%s",
+                              "PSVietHoa: some files are incomplete. Copy to /data/thuyetminh again:%s"),
+              names);
+  return needed;
 }
 
 /* Hand the engine ELF to elfldr, exactly like sending it from a PC. */
@@ -168,11 +215,9 @@ int psvh_tm_start_engine(char *msg, size_t msg_size) {
     snprintf(msg, msg_size, "engine đang chạy");
     return 0;
   }
-  for (size_t i = 0; i < sizeof k_files / sizeof *k_files; i++) {
-    if (k_files[i].need && !file_ok(k_files[i].path)) {
-      snprintf(msg, msg_size, "thiếu %s/%s", PSVH_TM_ROOT, k_files[i].what);
-      return -1;
-    }
+  if (tell_bad_files()) {
+    snprintf(msg, msg_size, "thiếu tệp trong " PSVH_TM_ROOT);
+    return -2;
   }
   return send_to_elfldr(PSVH_TM_ROOT "/tm_engine.elf", msg, msg_size);
 }
@@ -199,13 +244,14 @@ int psvh_tm_stop_engine(char *msg, size_t msg_size) {
     close(c);
   }
   if (!got_reply) {
-    FILE *pf = fopen(PSVH_TM_ROOT "/engine.pid", "r");
-    if (pf) {
-      int pid = 0;
-      if (fscanf(pf, "%d", &pid) == 1 && pid > 1 && pid != (int)getpid()) {
-        kill((pid_t)pid, SIGKILL);
-      }
-      fclose(pf);
+    const pid_t pid = psvh_pid_saved();
+    if (pid > 1 && pid != getpid()) {
+      static const psvh_guard_t guard = PSVH_GUARD_ENGINE;
+      psvh_guard_note_t note;
+      kill(pid, SIGKILL);
+      /* It cannot close its own note any more. */
+      if (psvh_guard_read(&guard, &note) && !strcmp(note.state, "trying"))
+        psvh_guard_write(&guard, note.build, "idle", note.stage);
     }
   }
   snprintf(msg, msg_size, "đã tắt chế độ Thuyết Minh (0%% CPU/RAM)");
@@ -235,34 +281,18 @@ static void *tm_thread(void *arg) {
   char msg[256];
   int rc = -1;
 
-  /* missing files: tell the user once, in plain words */
-  char missing[512] = {0};
-  int n = 0, need = 0;
-  for (size_t i = 0; i < sizeof k_files / sizeof *k_files; i++) {
-    if (!k_files[i].need || file_ok(k_files[i].path)) continue;
-    need++;
-    n += snprintf(missing + n, sizeof missing > (size_t)n ? sizeof missing - n : 0, "\n- %s",
-                  k_files[i].what);
-  }
-  if (need) {
-    LOG_WARN("Thuyet Minh: thieu %d file trong " PSVH_TM_ROOT, need);
-    notify_send(PSVH_T("Thuyết Minh: chưa đủ dữ liệu. Chép thư mục \"thuyetminh\" "
-                       "vào /data/ (qua FTP). Còn thiếu:%s",
-                       "Narration: data missing. Copy the \"thuyetminh\" folder "
-                       "to /data/ (via FTP). Missing:%s"),
-                missing);
-    return NULL;
-  }
-
   for (int attempt = 0; attempt < 3; attempt++) {
     rc = psvh_tm_start_engine(msg, sizeof msg);
     LOG_INFO("Thuyet Minh engine [try %d] (%d): %s", attempt + 1, rc, msg);
-    if (rc == 0) break;
+    if (rc == 0 || rc == -2) break;
     sleep(1);
   }
+  if (rc == -2) return NULL;   /* told already, file by file */
   if (rc != 0)
     notify_send(PSVH_T("Thuyết Minh: không bật được engine — %s",
                        "Narration: could not start the engine — %s"), msg);
+  else
+    compare_versions();
   return NULL;
 }
 

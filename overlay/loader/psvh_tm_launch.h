@@ -22,15 +22,20 @@ extern "C" {
 #define PSVH_TM_ROOT   "/data/thuyetminh"
 #define PSVH_TM_PORT   8390
 
-/* Writes a JSON object {"ok":bool,"running":bool,"mode":bool,"missing":[...]} into out. */
+/* Writes {"ok":bool,"mode":bool,"crashed":bool,"running":bool,"root":"..",
+ * "missing_count":n,"missing":[{"file":"..","need":bool,"partly":bool}, up to 4]}. */
 int psvh_tm_check_json(char *out, size_t out_size);
 
 /* Persisted master narration service mode (1 = enabled, 0 = off to save CPU/RAM). */
 int psvh_tm_get_mode(void);
 void psvh_tm_set_mode(int on);
 
+/* Off until the player switches it on again; the menu tells why. */
+void psvh_tm_off_after_crash(void);
+
 /* Start the engine now (if resources are complete and it is not running).
- * Returns 0 when it is running or was handed to elfldr. */
+ * Returns 0 when it is running or was handed to elfldr, -2 when files are
+ * missing or cut off (the TV has then named them). */
 int psvh_tm_start_engine(char *msg, size_t msg_size);
 
 /* Stop the running engine immediately (frees 100% CPU/RAM). */

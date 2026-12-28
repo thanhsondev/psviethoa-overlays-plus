@@ -4,6 +4,7 @@ Outputs in release/thuyetminh/viethoa/:
   - catalog_ui.json             : Compact 223-game JSON (with 76 'Việt hóa' badges/sources) for Phone Web UI (:8386/#tm)
   - profiles.tsv                : Pre-built system prompts, TitleIDs, and regions for tm_engine.elf
   - terms.tsv                   : Per-game character/lore glossary terms (3,739 entries) for dynamic AI context
+  - menu_ui.tsv                 : Edited by hand, words of game menus only (not built here)
   - common_ui.tsv               : Offline SettingsGlossary + universal game menus/prompts
   - grand-theft-auto-vi.vhbin   : Compact binary script-ordered TranslationMemory (600,000+ GTA VI lines!)
   - grand-theft-auto-vi.tsv     : 6,194 GTA VI menu/phone/mission TSV lines (human-readable fallback)

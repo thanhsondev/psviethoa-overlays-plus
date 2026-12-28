@@ -373,6 +373,20 @@ void set_error(const std::string& text) {
   model_error = text;
 }
 
+double now_ms() {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Needs mt_lock. Reads one byte of every page, 1 ms when all of them are in memory.
+double touch_model_locked() {
+  const double start = now_ms();
+  const volatile unsigned char* p = model->data.get();
+  for (size_t i = 0; i < pack_bytes; i += 4096) (void)p[i];
+  return now_ms() - start;
+}
+
+double next_touch = 0;
+
 // Needs mt_lock. Throws when the file is missing or damaged.
 void load_model_locked() {
   if (model) return;
@@ -401,6 +415,18 @@ void tm_mt_preload() {
     set_error(e.what());
     load_failed = true;
   }
+}
+
+// A big game needs the memory: pages nobody has used for some seconds are taken
+// away, and the next line then waited 5 to 7 s for these 70 MB (The Witcher 3 on
+// a PS5). Used every few seconds they stay. When they do not, the game is short of
+// memory and reading them again and again would only make that worse.
+void tm_mt_keep_warm() {
+  std::unique_lock<std::mutex> guard(mt_lock, std::try_to_lock);
+  if (!guard || !model || now_ms() < next_touch) return;
+  const double took = touch_model_locked();
+  next_touch = now_ms() + (took > 400 ? 20000 : 2500);
+  if (took > 100) tm_log("AI dịch bị đẩy khỏi bộ nhớ, lấy lại trong %.0f ms (đang rảnh)", took);
 }
 
 void tm_mt_release() {
@@ -456,7 +482,10 @@ bool tm_mt_translate(const std::string& src, std::string& text, std::string& err
   }
   try {
     load_model_locked();
+    const double back = touch_model_locked();
+    if (back > 100) tm_log("AI dịch bị đẩy khỏi bộ nhớ, câu này phải chờ %.0f ms", back);
     text = model->translate(src);
+    next_touch = now_ms() + 2500;
     return true;
   } catch (const std::exception& e) {
     error = e.what();

@@ -30,6 +30,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import payload_common
+
 _default_sdk = Path(r'D:\ps5sdk') if Path(r'D:\ps5sdk').exists() else (HERE.parent / 'tools/ps5sdk/ps5-payload-sdk')
 SDK = Path(os.environ.get('PS5_SDK', str(_default_sdk)))
 SYS = SDK / 'target'
@@ -235,13 +238,14 @@ def main():
         encoding='utf-8')
 
     print('==> Loader (tim SceShellUI, nang quyen, ptrace, nhung payload)')
-    loader_sources = sorted((src / 'loader').glob('*.c')) + [embed]
+    loader_sources = sorted((src / 'loader').glob('*.c')) + [payload_common.GUARD, embed]
     loader_flags = ['-Wall', '-Wno-unused-function',
-                    '-I', str(src / 'loader'), '-I', str(src / 'common')]
+                    '-I', str(src / 'loader'), *payload_common.FLAGS]
     if args.selftest:
         loader_flags.append('-DPSVH_SELFTEST')
     objects = compile_all(loader_sources, out / 'obj_loader', env,
                           loader_flags)
+    payload_common.check_kernel_calls(tool('llvm-nm'), objects)
     link(loader_elf, objects, env, cxx=False, startfiles=True)
 
     manifest = verify_elf(loader_elf)

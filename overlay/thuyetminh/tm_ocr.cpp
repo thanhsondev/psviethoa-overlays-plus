@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "tm_ocr.h"
+#include "tm_screen.hpp"
 #include "tm_thread.h"
 
 #include <onnxruntime_cxx_api.h>
@@ -105,8 +106,8 @@ struct Box {
   float score;
 };
 
-std::vector<Box> detect(State& s, const uint8_t* gray, int w, int h, int pitch) {
-  float r = std::min(1.0f, (float)kDetLimit / (float)std::max(w, h));
+std::vector<Box> detect(State& s, const uint8_t* gray, int w, int h, int pitch, int limit = kDetLimit) {
+  float r = std::min(1.0f, (float)limit / (float)std::max(w, h));
   int nh = std::max(32, (int)std::lround(h * r / 32.0f) * 32);
   int nw = std::max(32, (int)std::lround(w * r / 32.0f) * 32);
 
@@ -121,7 +122,10 @@ std::vector<Box> detect(State& s, const uint8_t* gray, int w, int h, int pitch) 
   const char* in_names[] = {"x"};
   Ort::AllocatedStringPtr out_name = s.det->GetOutputNameAllocated(0, Ort::AllocatorWithDefaultOptions());
   const char* out_names[] = {out_name.get()};
-  auto outs = s.det->Run(Ort::RunOptions{nullptr}, in_names, &x, 1, out_names, 1);
+  Ort::RunOptions run;
+  /* The large search needs four times the memory of a subtitle: give it back. */
+  if (limit > 1000) run.AddConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0");
+  auto outs = s.det->Run(run, in_names, &x, 1, out_names, 1);
   const float* prob = outs[0].GetTensorData<float>();
 
   /* 4-connected components of prob > thresh */
@@ -179,7 +183,26 @@ std::vector<Box> detect(State& s, const uint8_t* gray, int w, int h, int pitch) 
   return boxes;
 }
 
-float recognize(State& s, const uint8_t* gray, int w, int h, int pitch, std::string& text) {
+/* The column near the middle where cutting a long line hurts least: a gap
+ * between words has the fewest edges. */
+int quiet_column(const uint8_t* gray, int w, int h, int pitch) {
+  const int a = w * 35 / 100, b = w * 65 / 100, half = std::max(2, h / 12);
+  std::vector<int> edge((size_t)w, 0);
+  for (int y = h / 8; y < h - h / 8; ++y) {
+    const uint8_t* row = gray + (size_t)y * pitch;
+    for (int x = std::max(1, a - half); x < std::min(w, b + half + 1); ++x) edge[x] += std::abs(row[x] - row[x - 1]);
+  }
+  int at = w / 2;
+  long least = -1;
+  for (int x = a; x < b; ++x) {
+    long sum = 0;
+    for (int k = -half; k <= half; ++k) sum += edge[x + k];
+    if (least < 0 || sum < least) { least = sum; at = x; }
+  }
+  return at;
+}
+
+float read_piece(State& s, const uint8_t* gray, int w, int h, int pitch, std::vector<tm_screen::Glyph>& out) {
   int tw = (int)std::ceil((double)kRecH * w / h / 4.0) * 4;
   tw = std::max(32, std::min(tw, kRecMaxW));
   static const float mean[3] = {0.5f, 0.5f, 0.5f};
@@ -198,7 +221,7 @@ float recognize(State& s, const uint8_t* gray, int w, int h, int pitch, std::str
   const int steps = (int)dims[1], ncls = (int)dims[2];
   const float* lg = outs[0].GetTensorData<float>();
 
-  text.clear();
+  const size_t first = out.size();
   double conf_sum = 0;
   int conf_n = 0, prev = -1;
   for (int t = 0; t < steps; t++) {
@@ -212,11 +235,45 @@ float recognize(State& s, const uint8_t* gray, int w, int h, int pitch, std::str
       for (int c = 0; c < ncls; c++) z += std::exp((double)(row[c] - mx));
       conf_sum += 1.0 / z;
       conf_n++;
-      if (best != prev && best - 1 < (int)s.vocab.size()) text += s.vocab[best - 1];
+      const float x = ((float)t + .5f) * (float)w / (float)steps;
+      if (best != prev && best - 1 < (int)s.vocab.size()) {
+        out.push_back({s.vocab[best - 1], x, (float)(1.0 / z)});
+      } else if (best == prev && out.size() > first) {
+        out.back().x += (x - out.back().x) * .5f;
+      }
     }
     prev = best;
   }
   return conf_n ? (float)(conf_sum / conf_n) : 0.0f;
+}
+
+float recognize(State& s, const uint8_t* gray, int w, int h, int pitch, std::string& text,
+                std::vector<tm_screen::Glyph>* where = nullptr) {
+  std::vector<tm_screen::Glyph> all;
+  float conf;
+  if ((long)w * kRecH > (long)h * kRecMaxW * 11 / 10) {
+    /* Squeezed into the model's width the letters would touch: read two halves. */
+    const int cut = quiet_column(gray, w, h, pitch);
+    const float a = read_piece(s, gray, cut, h, pitch, all);
+    const size_t left = all.size();
+    if (left && all.back().c != " ") all.push_back({" ", (float)cut, 1});
+    const size_t from = all.size();
+    const float b = read_piece(s, gray + cut, w - cut, h, pitch, all);
+    for (size_t i = from; i < all.size(); ++i) all[i].x += (float)cut;
+    if (from < all.size() && all[from].c == " ") all.erase(all.begin() + from);
+    const size_t right = all.size() - std::min(from, all.size());
+    conf = left + right ? (a * left + b * right) / (left + right) : 0.0f;
+  } else {
+    conf = read_piece(s, gray, w, h, pitch, all);
+  }
+  /* The alphabet has no (R) sign: "PlayStation@5". */
+  auto letter = [](const std::string& c) { return c.size() > 1 || std::isalpha((unsigned char)c[0]); };
+  for (size_t i = 1; i < all.size(); ++i)
+    if (all[i].c == "@" && letter(all[i - 1].c) && (i + 1 == all.size() || !letter(all[i + 1].c))) all[i].c = "\u00AE";
+  text.clear();
+  for (const auto& g : all) text += g.c;
+  if (where) *where = std::move(all);
+  return conf;
 }
 
 }  // namespace
@@ -224,24 +281,29 @@ float recognize(State& s, const uint8_t* gray, int w, int h, int pitch, std::str
 struct OcrThreadArg {
   OrtThreadWorkerFn fn;
   void* param;
+  int priority;
 };
 
 static void* ocr_ort_thread_trampoline(void* p) {
   auto* arg = static_cast<OcrThreadArg*>(p);
   OrtThreadWorkerFn fn = arg->fn;
   void* param = arg->param;
+  const int priority = arg->priority;
   delete arg;
-  tm_thread_background();
+  tm_thread_priority(priority);
   fn(param);
   return nullptr;
 }
 
-static OrtCustomThreadHandle ocr_ort_create_thread(void*, OrtThreadWorkerFn fn, void* param) {
+/* `priority` points to one of the two levels below. */
+static const int k_voice_level = TM_VOICE_PRIORITY, k_read_level = TM_READ_PRIORITY;
+
+static OrtCustomThreadHandle ocr_ort_create_thread(void* priority, OrtThreadWorkerFn fn, void* param) {
   pthread_t t{};
   pthread_attr_t at;
   pthread_attr_init(&at);
   pthread_attr_setstacksize(&at, 2 * 1024 * 1024);
-  auto* arg = new OcrThreadArg{fn, param};
+  auto* arg = new OcrThreadArg{fn, param, *static_cast<const int*>(priority)};
   if (pthread_create(&t, &at, ocr_ort_thread_trampoline, arg) != 0) {
     delete arg;
     pthread_attr_destroy(&at);
@@ -270,6 +332,7 @@ extern "C" int tm_ocr_init(const char* dir, int threads) {
         to.SetGlobalInterOpNumThreads(1);
         to.SetGlobalSpinControl(0);
         to.SetGlobalCustomCreateThreadFn(ocr_ort_create_thread);
+        to.SetGlobalCustomThreadCreationOptions(const_cast<int*>(&k_voice_level));
         to.SetGlobalCustomJoinThreadFn(ocr_ort_join_thread);
         s.env.reset(new Ort::Env(to, ORT_LOGGING_LEVEL_WARNING, "thuyetminh"));
       } else {
@@ -277,12 +340,13 @@ extern "C" int tm_ocr_init(const char* dir, int threads) {
       }
     }
     Ort::SessionOptions so;
-    if (nthr > 1) {
-      so.DisablePerSessionThreads();
-    } else {
-      so.SetIntraOpNumThreads(1);
-      so.SetInterOpNumThreads(1);
-    }
+    /* Threads of its own: in the shared pool, which the voices use, a line
+     * waited for the sentence being spoken and took twice as long to read. */
+    so.SetIntraOpNumThreads(nthr);
+    so.SetInterOpNumThreads(1);
+    so.SetCustomCreateThreadFn(ocr_ort_create_thread);
+    so.SetCustomThreadCreationOptions(const_cast<int*>(&k_read_level));
+    so.SetCustomJoinThreadFn(ocr_ort_join_thread);
     so.AddConfigEntry("session.load_model_format", "ORT");
     so.AddConfigEntry("session.intra_op.allow_spinning", "0");
     std::string d(dir);
@@ -339,4 +403,51 @@ extern "C" int tm_ocr_run(const uint8_t* gray, int w, int h, int pitch, tm_ocr_l
     snprintf(s.status, sizeof s.status, "OCR lỗi (không rõ)");
   }
   return -1;
+}
+
+extern "C" int tm_ocr_find(const uint8_t* gray, int w, int h, int pitch, int limit, int (*out)[4], int max) {
+  State& s = st();
+  std::lock_guard<std::mutex> g(s.lock);
+  if (!s.ready || w < 8 || h < 8) return -1;
+  try {
+    int n = 0;
+    for (const Box& b : detect(s, gray, w, h, pitch, limit)) {
+      if (n >= max) break;
+      out[n][0] = b.x0; out[n][1] = b.y0; out[n][2] = b.x1; out[n][3] = b.y1;
+      ++n;
+    }
+    return n;
+  } catch (...) {
+    return -1;
+  }
+}
+
+extern "C" float tm_ocr_read(const uint8_t* gray, int w, int h, int pitch, char* out, int cap) {
+  State& s = st();
+  std::lock_guard<std::mutex> g(s.lock);
+  out[0] = 0;
+  if (!s.ready || w < 8 || h < 8) return 0;
+  try {
+    std::string text;
+    const float conf = recognize(s, gray, w, h, pitch, text);
+    snprintf(out, (size_t)cap, "%s", text.c_str());
+    return conf;
+  } catch (...) {
+    return 0;
+  }
+}
+
+std::vector<tm_screen::Line> tm_ocr_read_box(const uint8_t* gray, int pitch, int x0, int y0, int x1, int y1) {
+  State& s = st();
+  std::lock_guard<std::mutex> g(s.lock);
+  if (!s.ready || x1 - x0 < 8 || y1 - y0 < 8) return {};
+  try {
+    std::string text;
+    std::vector<tm_screen::Glyph> where;
+    recognize(s, gray + (size_t)y0 * pitch + x0, x1 - x0, y1 - y0, pitch, text, &where);
+    for (auto& c : where) c.x += (float)x0;
+    return tm_screen::cut_line(where, x0, y0, x1, y1);
+  } catch (...) {
+    return {};
+  }
 }

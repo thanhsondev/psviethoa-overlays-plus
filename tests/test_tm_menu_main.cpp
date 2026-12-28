@@ -24,6 +24,10 @@ int main() {
   assert(s.saved == 25 && s.saved_age == 1200 && !s.save_failed && !s.settings_saved);
   assert(s.voice_at == 3 && s.voices == 30 && std::string(s.voice) == "Yến Nhi (Miền Nam)");
   assert(std::string(s.stage) == "ready");
+  assert(!s.menu_tr && !s.sub_match && place(s) == PLACE_COVER);
+  assert(parse("v1\nmenu_tr=1\nsub_match=1\n", s) && s.menu_tr && place(s) == PLACE_MATCH);
+  for (const Text& t : place_names) assert(letters(t.vi) <= 18 && letters(t.en) <= 18);
+  for (const char* f : place_fields) assert(strlen(f) < 96);
   // An unknown mode of a newer version changes nothing.
   assert(parse("v1\nmode=karaoke\n", s) && s.mode == MODE_VOICE);
 
@@ -50,12 +54,13 @@ int main() {
   };
   for (const char* stage : stages)
     for (int mode = 0; mode < MODES; ++mode)
-      for (int bits = 0; bits < 64; ++bits) {
+      for (int bits = 0; bits < 128; ++bits) {
         State t = start;
         snprintf(t.stage, sizeof(t.stage), "%s", stage);
         t.mode = (Mode)mode;
         t.answers = bits & 1;
         t.wanted = bits & 2;
+        t.crashed = bits & 64;
         t.ai = bits & 4;
         t.lines = bits & 8 ? 629280 : 0;
         t.saved_age = bits & 16 ? 100 : -1;
@@ -64,11 +69,20 @@ int main() {
         t.quiet = bits & 8 ? 60 : 0;
         check(t);
       }
+  // After a panic the first page says why it is off, and only while it is off.
+  State down = start;
+  down.crashed = true;
+  char why[200];
+  stage_text(down, true, why, sizeof(why));
+  assert(!strstr(why, "tắt đột ngột"));
+  down.wanted = false;
+  stage_text(down, true, why, sizeof(why));
+  assert(strstr(why, "tắt đột ngột") && strstr(why, "← →"));
   for (auto& help : mode_help) assert(letters(help.vi) <= 62 && letters(help.en) <= 62);
   for (auto& name : mode_names) assert(letters(name.vi) <= 22 && letters(name.en) <= 22);
 
   Card card;
-  for (const char* code : {"loading", "ready", "ready_vi", "no_ai", "no_ocr"})
+  for (const char* code : {"loading", "ready", "ready_vi", "ai_off", "no_ai", "no_ocr"})
     for (int packs : {0, 629280})
       for (bool vi : {true, false}) {
         assert(notice_text(code, packs, 8192, vi, card) && card.title[0] && card.text[0]);

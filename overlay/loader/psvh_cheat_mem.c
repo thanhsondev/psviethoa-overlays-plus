@@ -49,7 +49,7 @@ static unsigned long proc_cr3(pid_t pid) {
 
   unsigned long vmspace =
       (unsigned long)kernel_getlong(proc + KERNEL_OFFSET_PROC_P_VMSPACE);
-  if (!vmspace) {
+  if (!psvh_kptr_ok(vmspace, 8)) {
     snprintf(s_last_error, sizeof(s_last_error),
              PSVH_T("pid %d không có vmspace", "pid %d has no vmspace"),
              (int)pid);
@@ -74,7 +74,7 @@ static unsigned long proc_cr3(pid_t pid) {
              (int)pid);
     return 0;
   }
-  if (!data[0] || !data[1]) {
+  if (!psvh_kptr_ok(data[0], 4096) || (data[1] & 0xffful) || !psvh_phys_ok(data[1], 4096)) {
     snprintf(s_last_error, sizeof(s_last_error),
              PSVH_T("pmap của pid %d rỗng (pml4=0x%lx cr3=0x%lx)",
                     "pmap of pid %d is empty (pml4=0x%lx cr3=0x%lx)"), (int)pid, data[0],
@@ -96,6 +96,7 @@ static unsigned long virt2phys(unsigned long cr3, unsigned long va,
   /* PML4 (bit 39) -> PDP (30) -> PD (21) -> PT (12) */
   for (int shift = 39; shift >= 12; shift -= 9) {
     unsigned long index = (va >> shift) & 0x1fful;
+    if (!psvh_phys_ok(cr3, 4096)) return (unsigned long)-1;
     cr3 = (unsigned long)kernel_getlong(
         (intptr_t)(dmap + cr3 + index * sizeof(unsigned long)));
 
@@ -137,6 +138,11 @@ static int dmap_copy(pid_t pid, uintptr_t va, void *buf, size_t len,
 
     size_t chunk = (size_t)(limit - phys);
     if (chunk > len) chunk = len;
+    if (!psvh_phys_ok(phys, chunk)) {
+      snprintf(s_last_error, sizeof(s_last_error),
+               PSVH_T("Địa chỉ 0x%lx không nằm trong RAM", "Address 0x%lx is not in RAM"), addr);
+      return -1;
+    }
 
     int rc = writing ? kernel_copyin(p, (intptr_t)(s_dmap_base + phys), chunk)
                      : kernel_copyout((intptr_t)(s_dmap_base + phys), p, chunk);

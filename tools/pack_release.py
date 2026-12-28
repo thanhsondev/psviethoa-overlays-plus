@@ -1,6 +1,6 @@
 """Pack the release archives from freshly built ELFs and the files in release/.
 
-    python -I -X utf8 tools/pack_release.py v1.0.0-beta.2
+    python -I -X utf8 tools/pack_release.py v1.0.0-beta.3
 
 Writes build/release/: the overlay ELF, a Full archive, an Update archive without
 the voice and text-reading models of older releases, and SHA256SUMS.txt.
@@ -47,6 +47,15 @@ def files(update: bool) -> list[Path]:
     return found
 
 
+def size_list() -> str:
+    """files.txt: the console compares it with what really arrived over FTP."""
+    root = RELEASE / "thuyetminh"
+    rows = [f"{path.stat().st_size}\t{path.relative_to(root).as_posix()}"
+            for path in sorted(root.rglob("*"))
+            if path.suffix in (".ort", ".bin", ".vhbin") or path.parent.name == "tts" and path.suffix == ".tsv"]
+    return "\n".join(["# size and name of each file, checked when the payload starts", *rows, ""])
+
+
 def pack(job: tuple[str, bool]) -> tuple[str, int, int]:
     target, update = job
     chosen = files(update)
@@ -54,11 +63,12 @@ def pack(job: tuple[str, bool]) -> tuple[str, int, int]:
         for path in chosen:
             archive.write(path, path.relative_to(RELEASE).as_posix(), zipfile.ZIP_DEFLATED, 6)
         archive.write(ROOT / "LICENSE", "LICENSE", zipfile.ZIP_DEFLATED, 6)
+        archive.writestr("thuyetminh/files.txt", size_list(), zipfile.ZIP_DEFLATED)
     with zipfile.ZipFile(target) as archive:
         if archive.testzip():
             raise SystemExit(f"{target} is damaged")
         names = set(archive.namelist())
-    needed = {"psvh_overlay.elf", "HUONG_DAN.txt", "thuyetminh/tm_engine.elf",
+    needed = {"thuyetminh/files.txt", "psvh_overlay.elf", "HUONG_DAN.txt", "thuyetminh/tm_engine.elf",
               "thuyetminh/models/mt/opus-en-vi.bin", "thuyetminh/viethoa/catalog_ui.json"}
     if not update:
         needed |= {"thuyetminh/models/ocr/det.ort", "thuyetminh/models/ocr/rec.ort"}
@@ -71,8 +81,8 @@ def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
     version = sys.argv[1]
-    if version.lstrip("v") not in (ROOT / "overlay/thuyetminh/tm_service.h").read_text(encoding="utf-8"):
-        raise SystemExit(f"TM_VERSION is not {version}")
+    if f'"{version.lstrip("v")}"' not in (ROOT / "overlay/common/psvh_version.h").read_text(encoding="utf-8"):
+        raise SystemExit(f"PSVH_VERSION is not {version}")
     refresh()
     OUT.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(RELEASE / "psvh_overlay.elf", OUT / "psvh_overlay.elf")

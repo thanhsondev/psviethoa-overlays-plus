@@ -65,10 +65,17 @@ def main() -> None:
         if source.name == "test_local_mt_main.cpp":
             sources.extend(ROOT / "overlay/thuyetminh" / name
                            for name in ("tm_local_mt.cpp", "tm_translate.cpp"))
+        if source.name == "test_kernel_guard_main.cpp":
+            flags += ["-I", ROOT / "tests/stubs"]
+        if source.name == "test_screen_main.cpp":
+            sources.append(ROOT / "overlay/thuyetminh/tm_screen.cpp")
         jobs.append(([*compiler(), *flags, *sources, "-o", exe], exe))
-    # Compile side by side, but run one at a time: some tests check timing.
+    # Compile (and read text) side by side, but run one at a time: some tests check timing.
     with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        ocr = pool.submit(run_ocr) if args.ocr else None
         list(pool.map(lambda job: subprocess.run(job[0], check=True), jobs))
+        if ocr:
+            ocr.result()
     for _, exe in jobs:
         subprocess.run([exe], check=True, timeout=30, cwd=ROOT)
     page = (ROOT / "overlay/payload/web_server.cpp").read_text(encoding="utf8")
@@ -80,8 +87,6 @@ def main() -> None:
     print("PASS embedded JavaScript syntax")
     subprocess.run(["node", ROOT / "tests/test_hud_web.js"], check=True, timeout=20)
     subprocess.run(["node", ROOT / "tests/test_combo_web.js"], check=True, timeout=20)
-    if args.ocr:
-        run_ocr()
 
 
 if __name__ == "__main__":

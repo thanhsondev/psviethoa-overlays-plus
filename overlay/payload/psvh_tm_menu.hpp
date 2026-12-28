@@ -41,8 +41,10 @@ constexpr int max_volume = 300;   // same limit as tm_voice::max_volume
 struct State {
     bool answers;        // the engine replied to the last question
     bool wanted;         // the service is switched on
+    bool crashed;        // off because the console went down during the last run
     Mode mode;
     bool ai, sub_cover, sub_src, names, frame;
+    bool sub_match, menu_tr;   // subtitles in the look of the game; menus are translated too
     int style, sub_size, sub_bg, volume, speed;
     int voice_at, voices;
     char voice[48];
@@ -51,7 +53,7 @@ struct State {
     int quiet;           // questions in a row without an answer, about one a second
     bool save_failed, settings_saved;
 };
-constexpr State start = {false, true, MODE_BOTH, true, false, false, false, false,
+constexpr State start = {false, true, false, MODE_BOTH, true, false, false, false, false, false, false,
                          0, 32, 100, 100, 100, 0, 0, "", "start", 0, 0, -1, 0, false, true};
 
 /* Reads GET /api/tm/menu. Unknown lines are left for newer versions. */
@@ -77,6 +79,8 @@ inline bool parse(const char* text, State& out) {
         else if (is("style")) out.style = clamp(num, 0, 3);
         else if (is("sub_cover")) out.sub_cover = num != 0;
         else if (is("sub_src")) out.sub_src = num != 0;
+        else if (is("sub_match")) out.sub_match = num != 0;
+        else if (is("menu_tr")) out.menu_tr = num != 0;
         else if (is("sub_size")) out.sub_size = clamp(num, 18, 58);
         else if (is("sub_bg")) out.sub_bg = clamp(num, 0, 100);
         else if (is("volume")) out.volume = clamp(num, 0, max_volume);
@@ -101,6 +105,20 @@ inline bool parse(const char* text, State& out) {
     return true;
 }
 
+/* Where subtitles go is one choice of three. */
+enum Place { PLACE_BOTTOM, PLACE_COVER, PLACE_MATCH, PLACES };
+constexpr Text place_names[PLACES] = {
+    {"Cuối màn hình", "Bottom of screen"},
+    {"Đè lên chữ gốc", "Over the original"},
+    {"Như chữ của game", "Like the game"},
+};
+constexpr const char* place_fields[PLACES] = {
+    "\"sub_match\":false,\"sub_cover\":false",
+    "\"sub_match\":false,\"sub_cover\":true",
+    "\"sub_match\":true",
+};
+inline Place place(const State& s) { return s.sub_match ? PLACE_MATCH : s.sub_cover ? PLACE_COVER : PLACE_BOTTOM; }
+
 /* 629280 -> "629.280" (Vietnamese) or "629,280" (English). */
 inline const char* count_text(int value, bool vi, char (&out)[16]) {
     char digits[12];
@@ -121,6 +139,8 @@ inline void stage_text(const State& s, bool vi, char* out, size_t size) {
     char lines[16], saved[16];
     count_text(s.lines, vi, lines);
     count_text(s.saved, vi, saved);
+    if (!s.wanted && s.crashed)
+        return say("Lần trước PS5 tắt đột ngột. Bấm ← → để bật lại.", "The PS5 went down last time. ← → switches on.");
     if (!s.wanted) return say("Bấm ← → để chọn chế độ khác.", "Press ← → to choose another mode.");
     if (!s.answers && s.quiet > 20)
         return say("Dịch vụ không trả lời. Chọn Tắt, đợi rồi bật lại.", "No answer. Choose Off, wait, then switch on again.");
@@ -169,6 +189,8 @@ inline bool notice_text(const char* code, int packs, int saved, bool vi, Card& c
         return say("Thiếu tệp đọc chữ", "Text reader missing", "Chép lại thư mục models/ocr vào PS5", "Copy the models/ocr folder again");
     if (is("loading"))
         return say("Đang nạp bộ dịch", "Loading the translator", "Phụ đề sẽ có khi vào cảnh game", "Subtitles start with the first scene");
+    if (is("ai_off"))
+        return say("AI dịch đang tắt", "The AI translator is off", "Bật AI dịch trong menu để dịch game này", "Turn it on in the menu for this game");
     if (is("ready_vi"))
         return say("Đã sẵn sàng đọc", "Ready to read", "Đọc phụ đề tiếng Việt của game", "Reads the game's Vietnamese subtitles");
     if (is("ready")) {

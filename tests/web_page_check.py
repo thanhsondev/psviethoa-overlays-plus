@@ -18,27 +18,39 @@ source = (ROOT / "overlay/payload/web_server.cpp").read_text(encoding="utf8")
 PAGE = "".join(re.findall(r'R"rawhtml\((.*?)\)rawhtml"', source, re.DOTALL))
 
 
+VOICES = [dict(id=i, name=n, gender=g, desc=d) for i, n, g, d in (
+    ("kokoro:ducduy", "Đức Duy", "male", "Miền Bắc · Nam tự nhiên chuẩn studio, 24 kHz (~0,2s)"),
+    ("trada:nam-mien-nam", "Minh Nam (Miền Nam)", "male", "Miền Nam · Nam tự nhiên 24 kHz siêu tốc (~0,1s)"),
+    ("trada:yen-nhi-mien-nam", "Yến Nhi (Miền Nam)", "female", "Miền Nam · Nữ nhẹ nhàng 24 kHz siêu tốc (~0,1s)"),
+    ("trada:tra-da-nu", "Trà Đá · Nữ", "female", "Trà Đá · Nữ sáng rõ ràng 24 kHz (~0,1s)"),
+    ("piper:hatde", "Hạt Dẻ", "female", "Miền Bắc · Nữ ấm áp (~0,3–1,5s khi chơi)"),
+    ("piper:yennhi", "Yến Nhi (Miền Nam)", "female", "Miền Nam · Nữ nhẹ nhàng (~0,3–1,5s khi chơi)"),
+    ("Mai Anh", "Mai Anh — Nữ · Bắc · Phong cách tin tức", "female", "Miền Bắc · Nữ · VieNeu, giọng nặng: trễ 1–5 giây khi chơi game"))]
+
+
 class Console:
     """The answers of the overlay, the loader and the engine."""
     def __init__(self):
         self.on = True
+        self.crashed = False
+        self.missing = []
         self.saves = True
         self.starting = 0
         self.posts = []
         self.lines = {"gta6": 25, "gow": 40}
         self.s = dict(play_mode="both", ai_on=True, tr_style=0, extra_prompt="", debug_frames=False,
                       skip_speaker=True, sub_cover=False, sub_show_src=False, sub_size=32, sub_bg=100,
-                      sub_y=928, sub_color="#FFFFFF", voice="yen", speed=1.0, volume=100,
+                      sub_y=928, sub_match=False, menu_tr=False, sub_color="#FFFFFF", voice="trada:tra-da-nu", speed=1.0, volume=100,
                       min_conf=.68, stable_ms=60)
 
     def state(self):
         s = self.s
-        keep = ("skip_speaker", "sub_cover", "sub_show_src", "sub_size", "sub_bg", "sub_y", "sub_color",
+        keep = ("skip_speaker", "sub_cover", "sub_show_src", "sub_size", "sub_bg", "sub_y", "sub_match", "menu_tr", "sub_color",
                 "voice", "speed", "volume", "min_conf", "stable_ms")
         return dict(ok=True, version="test", hw="PS5", title="PPSA00001", profile="gta6", enabled=True,
                     debug_frames=s["debug_frames"], play_mode=s["play_mode"], stage="ready",
                     settings_saved=self.saves, settings={k: s[k] for k in keep},
-                    voices=[dict(id="yen", name="Yến Nhi — Miền Nam"), dict(id="nam", name="Nam — Miền Bắc")],
+                    voices=VOICES,
                     regions=[], log=[dict(region=0, text="Đi thôi.", src="Let's go.", engine="opus_mt", ago_ms=900)],
                     translate=dict(catalog_games=223, viethoa_lines=629280, cache_lines=self.lines.get("gta6", 0),
                                    hits_viethoa=3, hits_cache=2, hits_local=5, local_only=True,
@@ -68,7 +80,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/": return self.send(PAGE, kind="text/html")
         if path == "/api/config": return self.send({}, 503)   # the page keeps its built-in defaults
-        if path == "/api/tm/service": return self.send(dict(ok=True, mode=ps5.on, running=ps5.on))
+        if path == "/api/tm/service": return self.send(dict(ok=not ps5.missing, mode=ps5.on, running=ps5.on, crashed=ps5.crashed, missing=ps5.missing))
         if path == "/api/tm/profiles": return self.send(dict(games=[dict(id="gta6", name="GTA VI", viethoa=629280)]))
         if path.startswith("/api/tm/") and not self.engine():
             return self.send(dict(ok=False, msg="off"), 503)
@@ -153,6 +165,9 @@ def main():
         page.evaluate("""() => { for (const v of [80, 60, 40]) { const e = document.getElementById('tmSubBg');
             e.value = v; e.dispatchEvent(new Event('input', {bubbles: true})); } }""")
         wait("sends the slider once", lambda: configs()[1:] == [{"sub_bg": 40}])
+        for box, field in (("tmMenuTr", "menu_tr"), ("tmSubMatch", "sub_match")):
+            tr.locator(f"label:has(#{box})").click()
+            wait("sends " + field, lambda: configs()[-1] == {field: True})
         assert ps5.s["volume"] == 300
         print("PASS a control sends only its own setting")
 
@@ -161,6 +176,13 @@ def main():
         tr.locator('[data-pm="off"]').click()
         wait("switches off", lambda: not ps5.on and mode() == "off" and "Đang tắt." in stage.inner_text())
         assert ps5.s["play_mode"] == "voice", "Off must not overwrite the last mode"
+        ps5.crashed = True
+        wait("says why it is off after a panic", lambda: "tắt đột ngột" in stage.inner_text())
+        ps5.crashed = False
+        ps5.missing = [dict(file="models/ocr/rec.ort", need=True, partly=True)]
+        wait("names a file that was cut off", lambda: "models/ocr/rec.ort" in stage.inner_text())
+        ps5.missing = []
+        wait("is plainly off again", lambda: "Đang tắt." in stage.inner_text())
         wait("explains saved lines while off", lambda: "Bật một chế độ" in page.locator("#tmSavedText").inner_text())
         assert page.locator("#tmSavedClearAll").is_disabled()
         n = len(configs())
@@ -191,6 +213,43 @@ def main():
         if not tm.is_visible(): page.locator('button[data-tab="tm"]').first.click()
         wait("the second page shows the same mode", lambda: tm.locator(".tm-preset-card.on").get_attribute("data-pm") == "subs")
         shoot("web_narration.png")
+
+        # Voices: cards by group, one press chooses, the small button only plays.
+        def cards(): return [c.inner_text() for c in tm.locator(".tm-vcard-name").all()]
+        def said(): return [b["voice"] for p, b in ps5.posts if p == "/api/tm/speak"]
+        def used(): return tm.locator(".tm-vcard.on").get_attribute("data-vid") if tm.locator(".tm-vcard.on").count() else None
+        assert cards() == ["Minh Nam (Miền Nam)", "Yến Nhi (Miền Nam)", "Trà Đá · Nữ"], cards()
+        assert used() == "trada:tra-da-nu" and page.locator("#tmVoiceNow").inner_text() == "Trà Đá · Nữ"
+        assert page.locator("#tmModelTabs .on").inner_text() == "Trà Đá 24kHz (3)"
+        n = len(configs())
+        tm.locator('[data-vplay="trada:nam-mien-nam"]').click()
+        wait("plays a voice", lambda: said() == ["trada:nam-mien-nam"])
+        page.wait_for_timeout(500)
+        assert len(configs()) == n and used() == "trada:tra-da-nu", "listening must not choose the voice"
+        page.locator("#tmVoiceSearch").fill("yến nhi")
+        assert len(cards()) == 2, "a search looks through every group"
+        page.locator("#tmVoiceSearch").fill("")
+        page.locator('#tmModelTabs [data-m="all"]').click()
+        assert len(cards()) == 7
+        page.locator('#tmVoiceFilter [data-g="male"]').click()
+        assert cards() == ["Đức Duy", "Minh Nam (Miền Nam)"]
+        page.locator('#tmVoiceFilter [data-g="all"]').click()
+        page.locator('#tmModelTabs [data-m="piper"]').click()
+        tm.locator('[data-vid="piper:hatde"] .tm-vcard-name').click()
+        wait("chooses a voice", lambda: configs()[-1] == {"voice": "piper:hatde"} and used() == "piper:hatde")
+        page.locator("#tmSpeakTest").click()
+        wait("plays the chosen voice", lambda: said()[-1] == "piper:hatde")
+        ps5.s["voice"] = "piper:yennhi"   # changed with the controller
+        page.evaluate("document.activeElement.blur()")
+        wait("follows the TV menu", lambda: used() == "piper:yennhi")
+        width = page.evaluate("[document.documentElement.scrollWidth, innerWidth]")
+        assert width[0] <= width[1], f"page is wider than the phone: {width}"
+        shoot("web_voices.png")
+        page.set_viewport_size(dict(width=1200, height=900))
+        page.locator('#tmModelTabs [data-m="all"]').click()
+        shoot("web_voices_pc.png")
+        page.set_viewport_size(dict(width=390, height=844))
+        print("PASS voices: groups, filter, search, listen and choose")
 
         page.locator('button[data-tab="system"], button[data-tab="overview"]').first.click()
         assert page.locator(".action-bar").is_visible(), "other pages still need the save button"

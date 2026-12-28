@@ -28,6 +28,7 @@ struct TmTrConfig {
   std::string catalog_id;           /* "" = auto-detect by PS5/PS4 TITLE_ID, or explicit id */
   int style = 0;  // 0=original, 1=cha/con, 2=ta/ngươi, 3=tôi/bạn
   std::string extra_prompt;         /* Vietnamese word substitutions, applied after cache lookup */
+  bool menu = false;                /* a label on the screen, not a line of dialogue */
 };
 
 struct TmTrStats {

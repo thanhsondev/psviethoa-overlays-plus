@@ -1,4 +1,5 @@
 #undef NDEBUG
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <string>
@@ -29,6 +30,11 @@ int main() {
   assert(r.source == "opus_mt");
   assert(r.text.find("Tôi") != std::string::npos);
   assert(tm_mt_loaded());
+
+  /* Several sentences at once: none may be dropped. */
+  tm_tr_translate("Hold on. I hear something. Get down!", cfg, false, &r);
+  assert(r.ok && r.text.find("Tôi nghe") != std::string::npos && r.text.find("Tôi nghe") > 4);
+  assert(std::count(r.text.begin(), r.text.end(), '.') + std::count(r.text.begin(), r.text.end(), '!') == 3);
 
   cfg.style = 2;
   tm_tr_translate("I will protect you.", cfg, false, &r);
@@ -65,6 +71,25 @@ int main() {
   assert(list.find("\"lines\":2") != std::string::npos && list.find("PPSA99999") != std::string::npos);
   int files = 0;
   assert(tm_tr_clean_saved(&files) == 2 && files == 2);
+
+  // Menu labels: their own words, saved for next time, never part of a dialogue.
+  TmTrConfig menu = cfg, menu_packs = packs;
+  menu.menu = menu_packs.menu = true;
+  for (auto [en, vi] : {std::pair{"Outfits", "Trang phục"}, {"New Game", "Trò chơi mới"},
+                        {"New Game+", "Chơi mới+ (New Game+)"}, {"ADD TO TRUNK", "Thêm vào cốp xe"},
+                        {"Controller vibration", "Rung tay cầm"}}) {
+    tm_tr_translate(en, menu_packs, false, &r);
+    assert(r.ok && r.text == vi);
+  }
+  tm_tr_translate("Right", packs, false, &r);
+  assert(!r.ok);
+  tm_tr_translate("Show the old bridge on the map", menu, false, &r);
+  assert(r.ok && r.source == "opus_mt" && !tm_tr_is_fragment_of_recent("the old bridge on the map"));
+  tm_tr_translate("Show the old bridge on the map", menu_packs, false, &r);
+  assert(r.ok && r.source == "cache");
+  assert(tm_tr_clear_saved(false) == 2);
+  tm_tr_translate("We leave at dawn.", cfg, true, &r);
+  assert(r.ok);
 
   // Clearing one game leaves the others; clearing all leaves nothing.
   assert(tm_tr_clear_saved(false) == 1);

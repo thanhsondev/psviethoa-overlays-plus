@@ -288,29 +288,135 @@ inline int word_errors(const std::string& a, const std::string& b) {
   return d <= limit ? d : -1;
 }
 
-/* The same subtitle, still on screen, read slightly differently. */
+/* One word of a line was read differently: another line, or the eyes? "It's" and
+ * "W's": only one of them is a word, so it is the same line (1). "He" and "She"
+ * are both words, so somebody says something else (-1). 0: cannot tell. */
+inline int odd_word(const std::vector<std::string>& line, size_t at, const std::string& other) {
+  static const char* sure[] = {"the", "you", "not", "of", "and", "is", "it", "that", "in", "for", "we", "he", "she", "was", "are",
+                               "have", "with", "this", "what", "they", "his", "her", "your", "my", "will", "but", "from", "its",
+                               "im", "were", "has", "had"};
+  static const char* also[] = {
+      "a", "i", "to", "do", "an", "so", "no", "can", "me", "be", "at", "on", "by", "or", "if", "as", "up", "us", "go", "all",
+      "one", "out", "who", "how", "now", "get", "got", "too", "see", "say", "him", "our", "any", "did", "may", "let", "old",
+      "new", "way", "two", "day", "man", "men", "here", "then", "them", "than", "when", "come", "back", "time", "good", "just",
+      "know", "like", "make", "over", "only", "such", "take", "well", "want", "very", "even", "down", "look", "tell", "some",
+      "into", "been", "each", "more", "much", "must", "said", "same", "find", "give", "keep", "last", "left", "long", "need",
+      "once", "open", "part", "seem", "show", "side", "sure", "turn", "wait", "went", "work", "gone", "home", "life", "stay",
+      "talk", "true", "dead", "kill", "king", "lord", "why", "yes", "yet", "off", "own", "put", "ran", "run", "sit", "son",
+      "try", "use", "war", "there", "where", "their", "these", "those", "never", "ever", "am", "ill", "ive", "id", "youd", "hed", "wed", "hes", "shes", "lets", "cant", "dont", "wont",
+      "isnt", "aint", "nor", "ago", "ask", "bad", "big", "boy", "die", "end", "eye", "far", "few", "god", "gods", "help",
+      "hold", "hope", "kind", "land", "late", "live", "lost", "love", "mind", "move", "name", "next", "nor", "play", "read",
+      "rest", "road", "safe", "save", "stop", "that", "town", "till", "upon", "wall", "ways", "week", "wish", "word", "year"};
+  auto in = [](const auto& list, const std::string& w) {
+    return std::any_of(std::begin(list), std::end(list), [&](const char* k) { return w == k; });
+  };
+  auto known = [&](const std::string& w) { return in(sure, w) || in(also, w); };
+  auto digit = [](const std::string& w) { return std::any_of(w.begin(), w.end(), [](char c) { return c >= '0' && c <= '9'; }); };
+  const std::string& word = line[at];
+  if (digit(word) || digit(other)) return 0;
+  if (known(word) && known(other)) return -1;
+  if (line.size() < 5 || word.size() > 4 || other.size() > 4 || known(word) == known(other)) return 0;
+  for (size_t i = 0; i < line.size(); ++i) if (i != at && in(sure, line[i])) return 1;
+  return 0;
+}
+
+/* The same subtitle, still on screen, read slightly differently. In a long line
+ * one short word may be a letter off as well: "It's" is read as "If's". */
 inline bool same_line(const std::vector<std::string>& a, const std::vector<std::string>& b) {
   if (a.empty() || b.empty()) return false;
+  auto digits = [](const std::vector<std::string>& v) {
+    std::string o;
+    for (auto& k : v) for (char c : k) if (c >= '0' && c <= '9') o += c;
+    return o;
+  };
+  /* "can" and "can't" are one letter apart as well. */
+  auto denials = [](const std::vector<std::string>& v) {
+    static const char* no[] = {"no", "not", "never", "cannot", "cant", "dont", "wont", "isnt", "aint", "arent", "didnt", "doesnt",
+                               "wasnt", "werent", "couldnt", "wouldnt", "shouldnt", "hasnt", "havent", "hadnt"};
+    return std::count_if(v.begin(), v.end(), [](const std::string& k) {
+      return std::any_of(std::begin(no), std::end(no), [&](const char* n) { return k == n; });
+    });
+  };
   if (a.size() == b.size()) {
-    int errors = 0;
+    int errors = 0, odd = 0;
+    size_t odd_at = 0;
     size_t length = 0;
     for (size_t i = 0; i < a.size(); ++i) {
       const int e = word_errors(a[i], b[i]);
-      if (e < 0) return false;
-      errors += e;
+      if (e < 0) { ++odd; odd_at = i; }
+      errors += std::max(e, 0);
       length += a[i].size();
     }
-    return errors <= std::clamp((int)length / 16, 1, 4);
+    if (!odd) return errors <= std::clamp((int)length / 16, 1, 4);
+    if (const int same = odd == 1 ? odd_word(a, odd_at, b[odd_at]) : 0; same && (same < 0 || !errors)) return same > 0;
   }
-  // A lost or invented space: compare without spaces, but never swallow words
-  // appended to the line.
+  // Compare without spaces: one may be lost or invented. Words appended to the
+  // line are never swallowed, and numbers must agree.
   std::string x, y;
   for (auto& k : a) x += fuzzy_norm(k);
   for (auto& k : b) y += fuzzy_norm(k);
   if (x == y) return true;
-  const size_t len = std::min(x.size(), y.size());
-  return len >= 16 && x.compare(0, len, y, 0, len) && edit_distance(x, y, 1) <= 1;
+  const size_t len = std::min(x.size(), y.size()), most = std::max(x.size(), y.size());
+  if (len < 16 || most - len > 1 || !x.compare(0, len, y, 0, len) || digits(a) != digits(b) ||
+      denials(a) != denials(b)) return false;
+  const int limit = len >= 48 ? 2 : 1;
+  return edit_distance(x, y, limit) <= limit;
 }
+
+/* The voice is for what people say. A name, a button or a setting has no full
+ * stop and is one word, all capitals or Written Like This. */
+inline bool looks_like_label(const std::string& text) {
+  static const char* small[] = {"a", "an", "and", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "vs", "with"};
+  const std::string line = collapse_spaces(text);
+  if (line.empty() || ends_sentence(line) || strchr(",;:-\"", line.back())) return false;
+  int words = 0, big = 0, rest = 0, letters = 0, capitals = 0;
+  for (size_t i = 0; i < line.size();) {
+    size_t end = line.find(' ', i);
+    if (end == std::string::npos) end = line.size();
+    const std::string w = line.substr(i, end - i);
+    i = end + 1;
+    size_t k = 0;
+    while (k < w.size() && !((unsigned char)w[k] >= 0x80 || isalpha((unsigned char)w[k]))) ++k;
+    if (k == w.size()) continue;
+    if ((unsigned char)w[k] >= 0x80) { ++words; ++rest; continue; }
+    for (char c : w) { letters += isalpha((unsigned char)c) != 0; capitals += c >= 'A' && c <= 'Z'; }
+    ++words;
+    if (w[k] >= 'A' && w[k] <= 'Z') ++big;
+    else if (std::none_of(std::begin(small), std::end(small), [&](const char* s) { return w == s; })) ++rest;
+  }
+  if (words <= 1) return true;
+  if (letters && capitals * 10 >= letters * 9) return words <= 6;
+  return !rest && big >= 2;
+}
+
+/* Where the subtitles of this game stand. A line in the usual place needs no
+ * look at the rest of the screen, which takes a third of a second and more. */
+class Home {
+ public:
+  template <class Box>
+  bool knows(const Box& b, double now) const {
+    int like = 0;
+    for (const Seen& s : seen_) like += near(s, b);
+    return like >= 2 && now - at_ < 45000;
+  }
+  template <class Box>
+  void add(const Box& b, double now) {
+    seen_.push_back({b.x + b.w / 2, b.y + b.h, b.h / std::max(1, b.rows)});
+    if (seen_.size() > 12) seen_.erase(seen_.begin());
+    at_ = now;
+  }
+  void clear() { seen_.clear(); at_ = -1e9; }
+
+ private:
+  struct Seen { int mid, bottom, row; };
+  template <class Box>
+  static bool near(const Seen& s, const Box& b) {
+    const int row = b.h / std::max(1, b.rows);
+    return std::abs(s.mid - b.x - b.w / 2) < 16 && std::abs(s.bottom - b.y - b.h) < 12 && std::abs(s.row - row) < 9;
+  }
+  std::vector<Seen> seen_;
+  double at_ = -1e9;
+};
 
 // Only trim a contiguous run of whole words from the last visible subtitle.
 // Fuzzy prefix scores swallow short additions like "đi!" after a long line.
@@ -319,12 +425,15 @@ struct RollingMemory {
   std::vector<std::string> previous;
   std::vector<Seen> replaced;  // long lines that were on screen a moment ago
   double visible_at = 0;
+  int misses = 3;              // looks at the screen since then that did not find it
 
   std::string extract_new(const std::string& text, double now) {
     const auto line = collapse_spaces(text);
     auto [keys, starts] = split_words(line);
     if (keys.empty()) return {};
-    if (now - visible_at > 3000) previous.clear();
+    /* Time alone proves nothing: a busy console may not have looked at all. */
+    if (now - visible_at > 3000 && misses >= 3) previous.clear();
+    misses = 0;
     const double last_visible = visible_at;
     visible_at = now;
     if (same_line(previous, keys)) return {};
@@ -380,27 +489,54 @@ struct LiveGate {
 };
 
 /* Last check before the voice. The trackers above forget everything when a
- * region or profile changes, and two regions may cover the same line. Short
- * replies such as "No." are often said twice for real, so they always pass. */
+ * region or profile changes, and two regions may cover the same line. A paused
+ * game shows its line for minutes; until somebody says something else it is not
+ * said again. One word such as "No." is often said twice for real and passes. */
 struct SpokenGuard {
-  static constexpr double window_ms = 20000;
+  static constexpr double window_ms = 60000, last_ms = 120000, short_ms = 8000;
   struct Said { std::vector<std::string> keys; double at; };
   std::vector<Said> said;
 
   bool repeats(const std::string& text, double now) {
     auto keys = split_words(collapse_spaces(text)).keys;
-    if (keys.size() < 4) return false;
-    said.erase(std::remove_if(said.begin(), said.end(),
-                              [&](const Said& s) { return now - s.at > window_ms; }), said.end());
-    for (auto& s : said) {
-      if (!same_line(s.keys, keys)) continue;
-      s.at = now;
+    if (keys.size() < 2) return false;
+    for (size_t i = 0; i < said.size(); ++i) {
+      const bool last = i + 1 == said.size();
+      const double limit = keys.size() < 4 ? (last ? short_ms : 0) : last ? last_ms : window_ms;
+      if (now - said[i].at > limit || !same_line(said[i].keys, keys)) continue;
+      said[i].at = now;
       return true;
     }
     if (said.size() >= 16) said.erase(said.begin());
     said.push_back({std::move(keys), now});
     return false;
   }
+};
+
+/* A line that comes back a letter different needs no second translation. The
+ * better reading wins: after "itcher Senses" the real words are translated. */
+template <class Result>
+class Recall {
+ public:
+  const Result* find(const std::string& text, float conf, double now) {
+    const auto keys = split_words(collapse_spaces(text)).keys;
+    if (keys.size() < 3) return nullptr;
+    for (auto& e : list_) {
+      if (now - e.at > 60000 || e.conf + .02f < conf || !same_line(e.keys, keys)) continue;
+      e.at = now;
+      return &e.result;
+    }
+    return nullptr;
+  }
+  void add(const std::string& text, float conf, double now, const Result& r) {
+    if (list_.size() >= 12) list_.erase(list_.begin());
+    list_.push_back({split_words(collapse_spaces(text)).keys, conf, now, r});
+  }
+  void clear() { list_.clear(); }
+
+ private:
+  struct Entry { std::vector<std::string> keys; float conf; double at; Result result; };
+  std::vector<Entry> list_;
 };
 
 enum class Sample { Read, Reuse, Wait };
@@ -416,7 +552,176 @@ inline Sample sample_action(bool have, bool same, bool busy, double age_ms, doub
 }
 
 struct SubBox {
-  int x = 0, y = 0, w = 0, h = 0;
+  int x = 0, y = 0, w = 0, h = 0, rows = 1;
+};
+
+/* What is read for a region. A subtitle often sticks out of it: half letters
+ * give nonsense, so the window grows until the line is complete, with room for
+ * one more row. Only lines that belong to the region are used. */
+class Window {
+ public:
+  SubBox of(const SubBox& region) const {
+    const int x0 = std::max(0, region.x - side_), y0 = std::max(0, region.y - top_);
+    return {x0, y0, std::min(k_w, region.x + region.w + side_) - x0, std::min(k_h, region.y + region.h + bottom_) - y0};
+  }
+
+  /* `lines` in pixels of the screen, all that were found in the window. */
+  static std::vector<bool> belong(const SubBox& region, const std::vector<SubBox>& lines) {
+    std::vector<bool> in(lines.size());
+    for (size_t i = 0; i < lines.size(); ++i) {
+      const SubBox& l = lines[i];
+      in[i] = common(l.y, l.h, region.y, region.h) * 100 >= l.h * 45 &&
+              common(l.x, l.w, region.x, region.w) * 100 >= std::min(l.w, region.w) * 45;
+    }
+    for (bool more = true; more;) {
+      more = false;
+      for (size_t i = 0; i < lines.size(); ++i) {
+        if (in[i]) continue;
+        for (size_t k = 0; k < lines.size() && !in[i]; ++k) if (in[k] && joined(lines[i], lines[k])) in[i] = more = true;
+      }
+    }
+    return in;
+  }
+
+  /* Answers to choose from often stand right beside the subtitle. When a line
+   * is in the middle of the screen, rows that are not belong to something else,
+   * unless both begin at the same edge like one paragraph. */
+  static void only_middle(const std::vector<SubBox>& lines, std::vector<bool>& in) {
+    std::vector<SubBox> row(lines.size());
+    std::vector<bool> mid(lines.size());
+    bool any = false;
+    for (size_t i = 0; i < lines.size(); ++i) {
+      if (!in[i]) continue;
+      int x0 = lines[i].x, x1 = x0 + lines[i].w;      // a row may be found in pieces
+      for (size_t k = 0; k < lines.size(); ++k)
+        if (in[k] && common(lines[i].y, lines[i].h, lines[k].y, lines[k].h) * 2 > std::min(lines[i].h, lines[k].h)) {
+          x0 = std::min(x0, lines[k].x);
+          x1 = std::max(x1, lines[k].x + lines[k].w);
+        }
+      row[i] = {x0, lines[i].y, x1 - x0, lines[i].h};
+      mid[i] = std::abs(x0 + x1 - k_w) < 56;
+      any |= mid[i];
+    }
+    if (!any) return;
+    for (size_t i = 0; i < lines.size(); ++i)
+      for (size_t k = 0; k < lines.size(); ++k)
+        if (in[i] && in[k] && mid[i] && !mid[k] && std::abs(row[i].x - row[k].x) < lines[i].h / 2) return;
+    for (size_t i = 0; i < lines.size(); ++i) if (in[i] && !mid[i]) in[i] = false;
+  }
+
+  /* Hints for the buttons stand at the right, level with the subtitles. A row
+   * that begins right of the middle is not what somebody says. */
+  static void not_right(const SubBox& region, const std::vector<SubBox>& lines, std::vector<bool>& in) {
+    if (region.x > k_w / 2 - 200 || region.x + region.w < k_w / 2 + 200) return;   // put there on purpose
+    std::vector<bool> right(lines.size());
+    for (size_t i = 0; i < lines.size(); ++i) {
+      int x0 = lines[i].x;
+      for (size_t k = 0; k < lines.size(); ++k)
+        if (common(lines[i].y, lines[i].h, lines[k].y, lines[k].h) * 2 > std::min(lines[i].h, lines[k].h) && lines[k].x < x0 &&
+            joined(lines[i], lines[k])) x0 = lines[k].x;
+      right[i] = x0 > k_w / 2 + 80;
+    }
+    for (size_t i = 0; i < lines.size(); ++i) if (right[i]) in[i] = false;
+  }
+
+  /* True: the window was too small, read again before anything is believed. */
+  bool grow(const SubBox& region, const std::vector<SubBox>& lines, const std::vector<bool>& in) {
+    const SubBox w = of(region);
+    int top = top_, bottom = bottom_, side = side_;
+    for (size_t i = 0; i < lines.size(); ++i) {
+      if (!in[i]) continue;
+      const SubBox& l = lines[i];
+      const int row = std::clamp(l.h, 24, 80);
+      if (l.y <= w.y + 3) top = std::max(top, top_ + 64);
+      else if (l.y - row < w.y) top = std::max(top, region.y - (l.y - row - 12));
+      if (l.y + l.h >= w.y + w.h - 3) bottom = std::max(bottom, bottom_ + 64);
+      else if (l.y + l.h + row > w.y + w.h) bottom = std::max(bottom, l.y + l.h + row + 12 - region.y - region.h);
+      if (l.x <= w.x + 6 || l.x + l.w >= w.x + w.w - 6) side = k_w;
+    }
+    top = std::min(top, k_above);
+    bottom = std::min(bottom, k_below);
+    side = std::min(side, std::max({0, region.x - k_edge, k_w - k_edge - region.x - region.w}));
+    if (top <= top_ && bottom <= bottom_ && side <= side_) return false;
+    top_ = std::max(top, top_);
+    bottom_ = std::max(bottom, bottom_);
+    side_ = std::max(side, side_);
+    const SubBox now = of(region);
+    return now.x != w.x || now.y != w.y || now.w != w.w || now.h != w.h;
+  }
+
+  /* The window cannot grow any more and the letters are still cut. */
+  bool cut(const SubBox& region, const SubBox& l) const {
+    const SubBox w = of(region);
+    return (w.y > 0 && l.y <= w.y + 1) || (w.y + w.h < k_h && l.y + l.h >= w.y + w.h - 1);
+  }
+
+ private:
+  static constexpr int k_w = 1920, k_h = 1080, k_edge = 40, k_above = 170, k_below = 110;
+  static int common(int a, int an, int b, int bn) { return std::max(0, std::min(a + an, b + bn) - std::max(a, b)); }
+  static bool joined(const SubBox& a, const SubBox& b) {
+    const int low = std::min(a.h, b.h), high = std::max(a.h, b.h);
+    if (high * 10 > low * 15) return false;
+    if (common(a.y, a.h, b.y, b.h) * 10 >= low * 6)      // the rest of the same row
+      return std::max(a.x, b.x) - std::min(a.x + a.w, b.x + b.w) < low * 6 / 5;
+    const int gap = std::max(a.y, b.y) - std::min(a.y + a.h, b.y + b.h);
+    return gap < low * 7 / 10 && common(a.x, a.w, b.x, b.w) * 2 >= std::min(a.w, b.w) &&
+           (std::abs(2 * a.x + a.w - 2 * b.x - b.w) < low * 3 || std::abs(a.x - b.x) * 10 < low * 7);
+  }
+  /* A little more than the region from the start: half a line may not even be
+   * recognised as text. */
+  int top_ = 28, bottom_ = 28, side_ = 0;
+};
+
+/* The letters of the line are where they were, whatever moves behind them. The
+ * pictures are the 2x2 samples of the window that take_region_sig() makes. */
+inline bool letters_stay(const std::vector<uint8_t>& was, const std::vector<uint8_t>& is, const SubBox& window, const SubBox& line) {
+  const int sw = (window.w + 1) / 2, sh = (window.h + 1) / 2;
+  if (was.size() != is.size() || was.size() != (size_t)sw * sh || line.w <= 0) return false;
+  const int x0 = std::max(0, (line.x - window.x) / 2), x1 = std::min(sw, (line.x + line.w - window.x) / 2);
+  const int y0 = std::max(0, (line.y - window.y) / 2), y1 = std::min(sh, (line.y + line.h - window.y) / 2);
+  int bright = 0, kept = 0;
+  for (int y = y0; y < y1; ++y)
+    for (int x = x0; x < x1; ++x) {
+      if (was[(size_t)y * sw + x] <= 195) continue;
+      ++bright;
+      kept += is[(size_t)y * sw + x] > 165;
+    }
+  const int area = std::max(0, x1 - x0) * std::max(0, y1 - y0);
+  return bright >= 60 && bright * 25 >= area && bright * 100 <= area * 45 && kept * 100 >= bright * 93;
+}
+
+/* Finds the subtitles of a game for which nobody has drawn a region. They stand
+ * in the middle of the lower half and change; a hint or a label does not. */
+class Scout {
+ public:
+  static constexpr int x = 200, y = 580, w = 1520, h = 480;
+
+  /* Only while the region itself has nothing to read. */
+  bool due(double now, double last_text) {
+    if (now - last_text < 1500 || now < next_) return false;
+    next_ = now + (++tries_ < 200 ? 1100 : 2600);
+    return true;
+  }
+  static bool place(const SubBox& b) {
+    return b.h >= 18 && b.h <= 76 && b.w >= b.h * 4 && std::abs(2 * b.x + b.w - 1920) < 160;
+  }
+  bool sure(const SubBox& b, const std::string& text, float conf, double now) {
+    const int words = count_letter_words(text), mid = b.y + b.h / 2;
+    if (conf < .85f || words < 3) return false;
+    const bool other = std::abs(mid - seen_y_) < 14 && now - seen_at_ < 12000 && key_alnum(text) != seen_;
+    if (other || (words >= 4 && conf >= .9f && ends_sentence(text))) return true;
+    if (std::abs(mid - seen_y_) >= 14 || now - seen_at_ >= 12000) { seen_ = key_alnum(text); seen_y_ = mid; }
+    seen_at_ = now;
+    return false;
+  }
+  /* A region of the usual size with this line in the middle. */
+  static SubBox home(const SubBox& b) { return {320, std::clamp(b.y + b.h / 2 - 75, 0, 1080 - 150), 1280, 150}; }
+  void reset() { *this = Scout(); }
+
+ private:
+  double next_ = 0, seen_at_ = -1e9;
+  int tries_ = 0, seen_y_ = -100;
+  std::string seen_;
 };
 
 struct Runtime {  // One independent tracker per OCR region.
@@ -426,9 +731,11 @@ struct Runtime {  // One independent tracker per OCR region.
   std::string last_ocr_text;
   float last_ocr_conf = 0;
   SubBox last_box;
+  Window window;
   int half_drawn_count = 0;
 
   double ocr_cost_ms = 40;
+  Home home;
   RollingMemory rolling;
   std::string cand_key, cand_orig;
   double cand_since = 0;
@@ -463,8 +770,9 @@ struct Runtime {  // One independent tracker per OCR region.
       if (conf >= cand_conf || ends_sentence(orig)) cand_orig = orig;
       cand_conf = std::max(cand_conf, conf);
     }
-    if (cand_key.empty()) return accepted;
+    if (cand_key.empty()) { ++rolling.misses; return accepted; }
     if (!spoken) {
+      ++rolling.misses;
       int words = count_letter_words(cand_orig);
       bool complete = ends_sentence(cand_orig) && words > 0 &&
                       cand_conf >= (words >= 3 ? .90f : .95f);
@@ -476,6 +784,7 @@ struct Runtime {  // One independent tracker per OCR region.
       }
     } else {
       rolling.visible_at = now;
+      rolling.misses = 0;
     }
     return accepted;
   }

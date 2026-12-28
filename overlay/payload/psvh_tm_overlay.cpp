@@ -82,7 +82,7 @@ long tm_http(const char* method, const char* path, const char* body, char* out,
         __syscall(SYS_close, fd);
         return -1;
     }
-    static char raw[8192];
+    static char raw[20480];
     unsigned total = 0;
     while (total + 1 < sizeof(raw)) {
         long r = __syscall(SYS_read, fd, raw + total, sizeof(raw) - 1 - total);
@@ -109,6 +109,21 @@ struct TmRegion {
     char name[64];
 };
 
+constexpr int k_items = 64, k_patches = 20;
+
+/* One text of the game with its translation, a line of GET /api/tm/screen.txt. */
+struct ScreenItem {
+    int x, y, w, h;          // the patch over the original
+    float anchor, base, pitch;
+    int rows, extra, width, room, align, weight;
+    float px, rim;
+    unsigned ink, back[k_patches];
+    int strips, back_rows;   // colours of the patch, 0 = no patch
+    const char* text;        // inside s_screen
+    uint64_t sig, words;     // of the whole line, and of the text alone
+};
+char s_screen[16384];
+
 struct {
     bool engine_ok;
     bool enabled, debug, editing_remote;
@@ -132,6 +147,23 @@ struct {
     char sub_src_tag[24];
     char sub_vi[640];
     char sub_src[480];
+
+    /* Translations in the place, colours and size of the game's own text */
+    bool match;              // subtitles too
+    unsigned match_id, applied_match_id;
+    int match_rows;
+    enum { MATCH_GONE, MATCH_THERE, MATCH_UNCLEAR, MATCH_WAIT } match_state;
+    ScreenItem match_at;     // where the original stands, for match_at_id
+    unsigned match_at_id, match_wait_id;
+    int match_waits;
+    uint64_t applied_match, applied_match_at;
+    unsigned screen_seq, screen_have;
+    int item_count;
+    ScreenItem item[k_items];
+    uint64_t drawn[k_items], drawn_words[k_items]; // what each slot shows, 0 = free
+    bool shown[k_items];     // a page appears in one go, not word by word
+    float home_x[k_items][2];
+    bool items_hidden;
 
     /* Cached applied subtitle style to avoid unnecessary Mono calls */
     int  applied_sub_size;
@@ -199,6 +231,15 @@ enum {
     R_QR_CNT_CELL = 35,
     R_QR_CNT_LBL = 36,
     R_WELCOME = 37,
+
+    /* Texts in place: one layer for the menu, one widget tree per text */
+    R_SCREEN = 52,
+    R_SCREEN_BACK = 53,    /* all patches lie under all letters */
+    R_SCREEN_TEXT = 54,
+    R_MATCH = 55,
+    R_MATCH_PATCH0 = 56,   /* 56..75 */
+    R_BACK0 = 76,          /* 76..139 */
+    R_ITEM0 = 140,         /* 140..203 */
 };
 constexpr int k_src_lines = 2, k_sub_labels = tm_view::max_sub_lines + k_src_lines;
 
@@ -218,6 +259,45 @@ int hex_nib(char c) {
     return 15;
 }
 
+Rgb rgb_of(unsigned c) {
+    return Rgb{(float)(c >> 16 & 255) / 255.0f, (float)(c >> 8 & 255) / 255.0f, (float)(c & 255) / 255.0f};
+}
+
+/* "RRGGBB,RRGGBB" */
+int parse_colors(const char* p, unsigned* out, int most) {
+    int n = 0;
+    for (; *p && n < most; ++n) {
+        char* end = nullptr;
+        out[n] = (unsigned)strtoul(p, &end, 16);
+        if (end == p) break;
+        p = *end == ',' ? end + 1 : end;
+    }
+    return n;
+}
+
+/* The fields both lists share. Returns what follows them, or nullptr. */
+const char* parse_place(const char* p, ScreenItem& it) {
+    int anchor, base, pitch, px, rim, at = 0;
+    char ink[8] = "";
+    if (sscanf(p, "%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%6[0-9A-F]|%n", &it.x, &it.y, &it.w, &it.h, &anchor,
+               &base, &pitch, &it.rows, &it.extra, &it.width, &it.room, &it.align, &px, &it.weight, &rim, ink, &at) < 16 || !at)
+        return nullptr;
+    it.anchor = anchor / 10.0f;
+    it.base = base / 10.0f;
+    it.pitch = pitch / 10.0f;
+    it.px = px / 10.0f;
+    it.rim = rim / 10.0f;
+    it.ink = (unsigned)strtoul(ink, nullptr, 16);
+    p += at;
+    const char* end = strchr(p, '|');
+    const char* lower = strchr(p, ';');
+    if (!end) return nullptr;
+    it.strips = parse_colors(p, it.back, k_patches / 2);
+    it.back_rows = 1;
+    if (lower && lower < end && parse_colors(lower + 1, it.back + it.strips, it.strips) == it.strips) it.back_rows = 2;
+    return it.strips && it.px >= 6 ? end + 1 : nullptr;
+}
+
 Rgb parse_hex_rgb(const char* hex) {
     if (!hex || hex[0] != '#' || strlen(hex) < 7) return C_PUREW;
     int r = (hex_nib(hex[1]) << 4) | hex_nib(hex[2]);
@@ -226,51 +306,10 @@ Rgb parse_hex_rgb(const char* hex) {
     return Rgb{(float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f};
 }
 
-unsigned next_u8_cp(const char*& p) {
-    unsigned char c = (unsigned char)*p++;
-    if (c < 0x80) return c;
-    int n = (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
-    unsigned cp = n == 2 ? (c & 0x1F) : n == 3 ? (c & 0x0F) : (c & 0x07);
-    for (int k = 1; k < n && *p; k++) {
-        if (((unsigned char)*p & 0xC0) != 0x80) break;
-        cp = (cp << 6) | ((unsigned char)*p++ & 0x3F);
-    }
-    return cp;
-}
-
-float cp_advance_em(unsigned cp, bool bold) {
-    /* Zero-width combining diacritics */
-    if (cp >= 0x0300 && cp <= 0x036F) return 0.0f;
-    if (cp == ' ' || cp == '\t') return 0.27f;
-    float bw = bold ? 1.03f : 0.97f;
-    switch (cp) {
-        case 'i': case 'l': case 'I': case '!': case '|':
-        case '.': case ',': case ':': case ';': case '\'':
-        case 0x00EC: case 0x00ED: case 0x0129: case 0x1EC9: case 0x1ECB: /* ì í ĩ ỉ ị */
-            return 0.26f * bw;
-        case 't': case 'f': case 'r': case 'j':
-        case '(': case ')': case '[': case ']': case '-': case '"':
-            return 0.36f * bw;
-        case 'm': case 'w':
-            return 0.78f * bw;
-        case 'M': case 'W':
-            return 0.86f * bw;
-        case '?':
-            return 0.48f * bw;
-        default:
-            break;
-    }
-    if ((cp >= 'A' && cp <= 'Z') || cp == 0x0110 || cp == 0x0102 || cp == 0x01A0 || cp == 0x01AF ||
-        (cp >= 0x00C0 && cp <= 0x00DE) || (cp >= 0x1EA0 && cp <= 0x1EF8 && (cp % 2 == 0))) {
-        return 0.63f * bw;
-    }
-    return 0.53f * bw;
-}
-
 tm_view::Lines break_text(const char* text, int fpx, bool bold, float limit) {
     return tm_view::break_lines(text, limit, 0.27f * fpx, [&](const char* p, const char* end) {
         float w = 0;
-        while (p < end) w += cp_advance_em(next_u8_cp(p), bold) * fpx;
+        while (p < end) w += tm_view::cp_advance_em(tm_view::next_u8_cp(p), bold) * fpx;
         return w;
     });
 }
@@ -388,6 +427,9 @@ void parse_overlay(const char* t) {
     s.count = 0;
     s.enabled = s.debug = s.editing_remote = false;
     s.sub_active = false;
+    s.match = false;
+    s.match_state = s.MATCH_GONE;
+    s.screen_seq = 0;
     for (const char* line = t; line && *line;) {
         const char* nl = strchr(line, '\n');
         size_t len = nl ? (size_t)(nl - line) : strlen(line);
@@ -437,6 +479,24 @@ void parse_overlay(const char* t) {
                 snprintf(s.sub_color, sizeof(s.sub_color), "%s", f[5][0] == '#' ? f[5] : "#FFFFFF");
                 s.sub_show_src = atoi(f[6]) != 0;
             }
+        } else if (!strncmp(buf, "screen=", 7)) {
+            s.screen_seq = (unsigned)strtoul(buf + 7, nullptr, 10);
+        } else if (!strncmp(buf, "sub_look=", 9)) {
+            s.match = true;
+            int at = 0;
+            if (sscanf(buf + 9, "%u|%d|%n", &s.match_id, &s.match_rows, &at) >= 2 && at) {
+                const char* p = buf + 9 + at;
+                ScreenItem place{};
+                if (*p == '?') {
+                    s.match_state = s.MATCH_WAIT;
+                } else if (*p == '-') {
+                    s.match_state = s.MATCH_UNCLEAR;
+                } else if (parse_place(p, place)) {
+                    s.match_state = s.MATCH_THERE;
+                    s.match_at = place;
+                    s.match_at_id = s.match_id;
+                }
+            }
         } else if (!strncmp(buf, "sub_box=", 8)) {
             sscanf(buf + 8, "%d|%d|%d|%d", &s.sub_bx, &s.sub_by, &s.sub_bw, &s.sub_bh);
         } else if (!strncmp(buf, "sub_text=", 9)) {
@@ -475,11 +535,45 @@ void parse_overlay(const char* t) {
     }
 }
 
+/* Cuts the fields apart inside the buffer; the texts stay there. */
+void parse_screen(char* t) {
+    s.item_count = 0;
+    for (char* line = t; line && *line && s.item_count < k_items;) {
+        char* nl = strchr(line, '\n');
+        if (!nl) break;      // a cut off last line
+        *nl = '\0';
+        ScreenItem& it = s.item[s.item_count];
+        const char* text = strncmp(line, "item=", 5) ? nullptr : parse_place(line + 5, it);
+        if (text && *text) {
+            auto hash = [](const char* p) {
+                uint64_t h = 1469598103934665603ull;
+                for (; *p; ++p) h = (h ^ (unsigned char)*p) * 1099511628211ull;
+                return h ? h : 1;
+            };
+            it.sig = hash(line);
+            it.words = hash(text);
+            it.text = text;
+            ++s.item_count;
+        }
+        line = nl + 1;
+    }
+}
+
 bool poll_engine() {
     static char body[8192];
     long n = tm_http("GET", "/api/tm/overlay.txt", nullptr, body, sizeof(body));
     s.engine_ok = n > 0 && !strncmp(body, "v1", 2);
     if (s.engine_ok) parse_overlay(body);
+    else s.screen_seq = 0;
+    if (s.screen_seq == s.screen_have) return s.engine_ok;
+    psvh_ui_flush();         // no drawing job may still read the old texts
+    if (!s.screen_seq) {
+        s.item_count = 0;
+        s.screen_have = 0;
+    } else if (tm_http("GET", "/api/tm/screen.txt", nullptr, s_screen, sizeof(s_screen)) > 0) {
+        parse_screen(s_screen);
+        s.screen_have = s.screen_seq;
+    }
     return s.engine_ok;
 }
 
@@ -674,7 +768,7 @@ void show_sub(MonoClass* pc, bool menu_open) {
 }
 
 void update_sub_ui(MonoDomain* d, MonoClass* pc, MonoClass* lc, MonoObject* root, bool menu_open) {
-    bool want = !s.open && s.engine_ok && s.enabled && s.sub_cfg_on && s.sub_active && s.sub_vi[0];
+    bool want = !s.open && s.engine_ok && s.enabled && s.sub_cfg_on && !s.match && s.sub_active && s.sub_vi[0];
     if (!want) {
         if (s.sub_built && s.applied_sub_vis && slot(R_SUB_ROOT)) {
             Set_Property(pc, slot(R_SUB_ROOT), "X", kOffscreen);
@@ -798,6 +892,302 @@ void update_sub_ui(MonoDomain* d, MonoClass* pc, MonoClass* lc, MonoObject* root
 }
 
 /* ------------------------------------------------------- debug frames */
+
+/* --------------------------------------------- texts in the place of the game's own */
+
+/* One line of text that stands on `base`. Its box is wider than the text, so it
+ * never wraps. */
+MonoObject* make_letters(MonoDomain* d, MonoClass* pc, MonoClass* lc, MonoObject* parent, const ScreenItem& it,
+                         float base, float width, int px, Rgb color, const char* text, float* home) {
+    MonoObject* cell = mono_object_new(d, pc);
+    if (!cell) return nullptr;
+    const float w = width + 160.0f + px, h = tm_view::font_line * px + 2;
+    const float x = it.align == 1 ? it.anchor - w * 0.5f : it.align == 2 ? it.anchor - w : it.anchor;
+    if (home) *home = x;
+    mono_runtime_object_init(cell);
+    Set_Property(pc, cell, "Name", mono_string_new(d, "psvhTm"));
+    Set_Property(pc, cell, "X", x);
+    Set_Property(pc, cell, "Y", base - tm_view::font_up * px);
+    Set_Property(pc, cell, "Width", w);
+    Set_Property(pc, cell, "Height", h);
+    Set_Property(pc, cell, "BackgroundVisibility", false);
+    MonoObject* label = mono_object_new(d, lc);
+    if (!label) return nullptr;
+    mono_runtime_object_init(label);
+    Set_Property(lc, label, "Name", mono_string_new(d, "psvhTm"));
+    Set_Property(lc, label, "PositionType", 1);
+    Set_Property(lc, label, "MarginLeft", 0.0f);
+    Set_Property(lc, label, "MarginTop", 0.0f);
+    Set_Property(lc, label, "Width", w);
+    Set_Property(lc, label, "Height", h);
+    Set_Property(lc, label, "Text", mono_string_new(d, text));
+    MonoObject* font = CreateUIFont(px, 0, it.weight);
+    if (font) Set_Property_Invoke(lc, label, "Font", font);
+    Set_Property(lc, label, "HorizontalAlignment", it.align);
+    Set_Property(lc, label, "VerticalAlignment", 0);
+    Set_Property(lc, label, "FitWidthToText", false);
+    Set_Property(lc, label, "FitHeightToText", true);
+    Set_Property(lc, label, "NumberOfLines", 1);
+    MonoObject* col = CreateUIColor(color.r, color.g, color.b, 1.0f);
+    if (col) Set_Property_Invoke(lc, label, "TextColor", col);
+    Widget_Append_Child(cell, label);
+    if (parent) Widget_Append_Child(parent, cell);
+    return cell;
+}
+
+/* Hides the original under its own background. Edges fall between two pixels.
+ * `patch` keeps the coloured parts for later. */
+MonoObject* build_back(MonoDomain* d, MonoClass* pc, const ScreenItem& it, MonoObject** patch, float* home) {
+    const int parts = it.strips * it.back_rows;
+    if (parts == 1) {
+        *home = (float)it.x;
+        MonoObject* r = make_rect(d, pc, nullptr, (float)it.x, (float)it.y, (float)it.w, (float)it.h, rgb_of(it.back[0]), 1.0f);
+        if (patch) patch[0] = r;
+        return r;
+    }
+    *home = 0;
+    MonoObject* box = make_container(d, pc, nullptr, 0.0f, 0.0f);
+    for (int i = 0; box && i < parts; ++i) {
+        const int col = i % it.strips, row = i / it.strips;
+        const int x0 = it.x + it.w * col / it.strips, x1 = it.x + it.w * (col + 1) / it.strips;
+        const int y0 = it.y + it.h * row / it.back_rows, y1 = it.y + it.h * (row + 1) / it.back_rows;
+        MonoObject* r = make_rect(d, pc, box, (float)x0, (float)y0, (float)(x1 - x0), (float)(y1 - y0), rgb_of(it.back[i]), 1.0f);
+        if (patch) patch[i] = r;
+    }
+    return box;
+}
+
+/* Writes the translation where the original stands. A subtitle gets an outline
+ * and grows upwards, a menu text grows downwards. */
+MonoObject* build_letters(MonoDomain* d, MonoClass* pc, MonoClass* lc, const ScreenItem& it, bool subtitle, float* home) {
+    const tm_view::Stand at = tm_view::stand_text(it.text, it.px, it.rows, it.base, it.pitch, (float)it.width, (float)it.room,
+                                                  it.extra, it.align == 1, subtitle, it.weight > 0);
+    const tm_view::Fit& fit = at.fit;
+    const int n = fit.lines.count, px = at.px;
+    if (!n) return nullptr;
+
+    char text[640];
+    auto line = [&](int i) {
+        snprintf(text, sizeof(text), "%.*s", fit.lines.part[i].bytes, it.text + fit.lines.part[i].at);
+        return at.first + i * fit.pitch;
+    };
+    if (n == 1 && !subtitle) {
+        const float base = line(0);
+        return make_letters(d, pc, lc, nullptr, it, base, fit.width, px, rgb_of(it.ink), text, home);
+    }
+    *home = 0;
+    MonoObject* box = make_container(d, pc, nullptr, 0.0f, 0.0f);
+    if (!box) return nullptr;
+    if (subtitle) {
+        /* All outlines first: the one of the next line must not cut an accent. */
+        const float o = it.rim < 1.6f ? 1.6f : it.rim > 3.2f ? 3.2f : it.rim;
+        static constexpr float around[8][2] = {{-.71f, -.71f}, {.71f, -.71f}, {-.71f, .71f}, {.71f, .71f}, {0, -1}, {0, 1}, {-1, 0}, {1, 0}};
+        for (int i = 0; i < n; ++i)
+            for (int k = 0; k < (n > 2 ? 4 : 8); ++k) {
+                const float base = line(i);
+                ScreenItem moved = it;
+                moved.anchor += around[k][0] * o;
+                make_letters(d, pc, lc, box, moved, base + around[k][1] * o, fit.width, px, C_PUREB, text, nullptr);
+            }
+    }
+    for (int i = 0; i < n; ++i) {
+        const float base = line(i);
+        make_letters(d, pc, lc, box, it, base, fit.width, px, rgb_of(it.ink), text, nullptr);
+    }
+    return box;
+}
+
+void drop_item(MonoClass* wc, int i) {
+    remove_widget(wc, slot(R_BACK0 + i));
+    remove_widget(wc, slot(R_ITEM0 + i));
+    s.drawn[i] = 0;
+}
+
+/* Menu texts. Those that are gone leave at once. New ones are made a few at a
+ * time, so the shell keeps its frame rate, and appear together. */
+void update_items(MonoDomain* d, MonoClass* wc, MonoClass* pc, MonoClass* lc, MonoObject* root, bool hide) {
+    if (!slot(R_SCREEN)) {
+        if (!s.item_count) return;
+        MonoObject* layer = make_container(d, pc, nullptr, hide ? kOffscreen : 0.0f, 0.0f);
+        if (!layer) return;
+        slot(R_SCREEN) = layer;
+        slot(R_SCREEN_BACK) = make_container(d, pc, layer, 0.0f, 0.0f);
+        slot(R_SCREEN_TEXT) = make_container(d, pc, layer, 0.0f, 0.0f);
+        Widget_Append_Child(root, layer);
+        s.items_hidden = hide;
+    }
+    if (!slot(R_SCREEN_BACK) || !slot(R_SCREEN_TEXT)) return;
+    if (hide != s.items_hidden) {
+        Set_Property(pc, slot(R_SCREEN), "X", hide ? kOffscreen : 0.0f);
+        s.items_hidden = hide;
+    }
+    bool have[k_items] = {}, old[k_items] = {};
+    for (int i = 0; i < k_items; ++i) {
+        if (!s.drawn[i]) continue;
+        int at = 0;
+        while (at < s.item_count && (have[at] || s.item[at].sig != s.drawn[i])) ++at;
+        if (at < s.item_count) have[at] = true;
+        else old[i] = true;
+    }
+    /* New colours for the same words: the old ones stay until those are ready. */
+    for (int i = 0; i < k_items; ++i) {
+        if (!old[i]) continue;
+        bool again = false;
+        for (int at = 0; at < s.item_count; ++at) again |= !have[at] && s.shown[i] && s.item[at].words == s.drawn_words[i];
+        if (again) continue;
+        drop_item(wc, i);
+        old[i] = false;
+    }
+    int budget = 6, missing = 0;
+    for (int at = 0, i = 0; at < s.item_count; ++at) {
+        if (have[at]) continue;
+        if (!budget) { ++missing; continue; }
+        while (i < k_items && s.drawn[i]) ++i;
+        if (i == k_items) {
+            for (int k = 0; k < k_items; ++k) if (old[k]) { drop_item(wc, k); old[k] = false; i = k < i ? k : i; }
+            if (i == k_items) break;
+        }
+        const ScreenItem& it = s.item[at];
+        MonoObject* back = build_back(d, pc, it, nullptr, &s.home_x[i][0]);
+        MonoObject* text = back ? build_letters(d, pc, lc, it, false, &s.home_x[i][1]) : nullptr;
+        if (!text) return;
+        Set_Property(pc, back, "X", kOffscreen);
+        Set_Property(pc, text, "X", kOffscreen);
+        slot(R_BACK0 + i) = back;
+        slot(R_ITEM0 + i) = text;
+        Widget_Append_Child(slot(R_SCREEN_BACK), back);
+        Widget_Append_Child(slot(R_SCREEN_TEXT), text);
+        s.drawn[i] = it.sig;
+        s.drawn_words[i] = it.words;
+        s.shown[i] = false;
+        --budget;
+    }
+    if (missing) return;
+    for (int i = 0; i < k_items; ++i) {
+        if (s.drawn[i] && !s.shown[i]) {
+            Set_Property(pc, slot(R_BACK0 + i), "X", s.home_x[i][0]);
+            Set_Property(pc, slot(R_ITEM0 + i), "X", s.home_x[i][1]);
+            s.shown[i] = true;
+        }
+        if (old[i]) drop_item(wc, i);
+    }
+}
+
+bool items_pending() {
+    int drawn = 0;
+    for (int i = 0; i < k_items; ++i) {
+        if (!s.drawn[i]) continue;
+        if (!s.shown[i]) return true;
+        ++drawn;
+    }
+    if (drawn != s.item_count) return true;
+    for (int at = 0; at < s.item_count; ++at) {
+        int i = 0;
+        while (i < k_items && s.drawn[i] != s.item[at].sig) ++i;
+        if (i == k_items) return true;
+    }
+    return false;
+}
+
+void destroy_items(MonoClass* wc) {
+    remove_widget(wc, slot(R_SCREEN));
+    slot(R_SCREEN_BACK) = slot(R_SCREEN_TEXT) = nullptr;
+    for (int i = 0; i < k_items; ++i) {
+        slot(R_BACK0 + i) = slot(R_ITEM0 + i) = nullptr;
+        s.drawn[i] = 0;
+        s.shown[i] = false;
+    }
+    s.items_hidden = false;
+}
+
+void destroy_match(MonoClass* wc) {
+    remove_widget(wc, slot(R_MATCH));
+    for (int i = 0; i < k_patches; ++i) slot(R_MATCH_PATCH0 + i) = nullptr;
+    s.applied_match = 0;
+}
+
+/* The subtitle in the place of the original: no box, letters with an outline. */
+void update_match(MonoDomain* d, MonoClass* wc, MonoClass* pc, MonoClass* lc, MonoObject* root, bool menu_open) {
+    const bool want = !s.open && !menu_open && s.engine_ok && s.enabled && s.sub_cfg_on && s.match && s.sub_active &&
+                      s.sub_vi[0] && s.sub_bw > 0;
+    if (!want) {
+        if (slot(R_MATCH)) destroy_match(wc);
+        return;
+    }
+    bool same = slot(R_MATCH) && s.applied_match_id == s.match_id;
+    if (s.match_state == s.MATCH_WAIT) {
+        /* Its place is known in a moment: better than a jump. */
+        if (s.match_wait_id != s.match_id) { s.match_wait_id = s.match_id; s.match_waits = 0; }
+        if (same) return;
+        if (s.match_waits++ < 8) {
+            if (slot(R_MATCH)) destroy_match(wc);
+            return;
+        }
+    }
+    ScreenItem it{};
+    const bool blind = s.match_state == s.MATCH_UNCLEAR || s.match_state == s.MATCH_WAIT;
+    if (s.match_at_id == s.match_id) {
+        it = s.match_at;
+        if (s.match_state != s.MATCH_THERE) it.strips = 0;      // nothing left to cover
+    } else {
+        it.rows = s.match_rows > 0 ? s.match_rows : 1;
+        const float row = (float)s.sub_bh / it.rows, mid = s.sub_bx + s.sub_bw * 0.5f;
+        it.px = row * 0.66f < 22 ? 22 : row * 0.66f;
+        it.base = s.sub_by + row * 0.5f + it.px * tm_view::font_cap * 0.5f;
+        it.pitch = row;
+        it.align = mid > 860 && mid < 1060 ? 1 : 0;
+        it.anchor = it.align ? mid : (float)s.sub_bx;
+        it.width = s.sub_bw;
+        const float side = it.align ? 2 * (mid < 960 ? mid - 60 : 1860 - mid) : 1860.0f - s.sub_bx;
+        it.room = side < 1500 ? (int)side : 1500;
+        if (it.room < it.width) it.room = it.width;
+        it.extra = 1;
+        it.weight = 1;
+        it.ink = 0xFFFFFF;
+        if (blind) {
+            /* Its letters could not be measured: a black box, never two texts on each other. */
+            it.x = s.sub_bx - 8;
+            it.y = s.sub_by - 4;
+            it.w = s.sub_bw + 16;
+            it.h = s.sub_bh + 8;
+            it.strips = it.back_rows = 1;
+            it.back[0] = 0;
+        }
+    }
+    it.text = s.sub_vi;
+    uint64_t look = 14695981039346656037ull, at = look;
+    auto mix = [](uint64_t& h, int v) { h = (h ^ (unsigned)v) * 1099511628211ull; };
+    for (int v : {(int)(it.anchor * 10), (int)(it.base * 10), (int)(it.px * 10), it.rows, it.weight, (int)it.ink,
+                  it.strips * it.back_rows, it.strips}) mix(at, v);
+    for (int i = 0; i < it.strips * it.back_rows; ++i) mix(look, (int)it.back[i]);
+    same = same && at == s.applied_match_at;
+    if (same && look == s.applied_match) return;
+    if (same) {
+        /* The scene behind the line changed: only the patch follows. */
+        for (int i = 0; i < it.strips * it.back_rows; ++i) {
+            const Rgb c = rgb_of(it.back[i]);
+            MonoObject* col = CreateUIColor(c.r, c.g, c.b, 1.0f);
+            if (col && slot(R_MATCH_PATCH0 + i)) Set_Property_Invoke(pc, slot(R_MATCH_PATCH0 + i), "BackgroundColor", col);
+        }
+        s.applied_match = look;
+        return;
+    }
+    MonoObject* patch[k_patches] = {};
+    float home = 0;
+    MonoObject* box = make_container(d, pc, nullptr, 0.0f, 0.0f);
+    MonoObject* back = it.strips ? build_back(d, pc, it, patch, &home) : nullptr;
+    MonoObject* text = box ? build_letters(d, pc, lc, it, true, &home) : nullptr;
+    if (!text) return;
+    if (back) Widget_Append_Child(box, back);
+    Widget_Append_Child(box, text);
+    destroy_match(wc);
+    slot(R_MATCH) = box;
+    for (int i = 0; i < k_patches; ++i) slot(R_MATCH_PATCH0 + i) = patch[i];
+    Widget_Append_Child(root, box);
+    s.applied_match = look;
+    s.applied_match_at = at;
+    s.applied_match_id = s.match_id;
+}
 
 unsigned dbg_signature() {
     unsigned h = 2166136261u;
@@ -1032,6 +1422,8 @@ void psvh_tm_overlay_destroy(MonoClass* widget_class) {
     s.dbg_built = false;
     s.dbg_sig = 0;
     destroy_sub(widget_class);
+    destroy_match(widget_class);
+    destroy_items(widget_class);
     remove_widget(widget_class, slot(R_WELCOME));
     s.welcome_until = 0;
     s.welcome_shown = false;
@@ -1051,7 +1443,7 @@ bool psvh_tm_overlay_tick(MonoDomain* domain, MonoClass* widget_class, MonoClass
     if (!s_roots) return false;
 
     if (!root_widget) {
-        if (s.dbg_built || s.edit_built || s.sub_built || s.qr_built || s.welcome_shown || slot(R_WELCOME))
+        if (s.dbg_built || s.edit_built || s.sub_built || slot(R_SCREEN) || slot(R_MATCH) || s.qr_built || s.welcome_shown || slot(R_WELCOME))
             psvh_tm_overlay_destroy(widget_class);
         s.open = false;
         return false;
@@ -1123,6 +1515,8 @@ bool psvh_tm_overlay_tick(MonoDomain* domain, MonoClass* widget_class, MonoClass
     if (!in_game) {
         if (s.dbg_built) { remove_widget(widget_class, slot(R_DBG)); s.dbg_built = false; }
         if (s.sub_built) destroy_sub(widget_class);
+        if (slot(R_MATCH)) destroy_match(widget_class);
+        if (slot(R_SCREEN)) destroy_items(widget_class);
         if (s.edit_built) destroy_editor(widget_class);
         s.open = false;
         return false;
@@ -1155,6 +1549,11 @@ bool psvh_tm_overlay_tick(MonoDomain* domain, MonoClass* widget_class, MonoClass
     /* --- 2. Update On-TV Vietnamese Subtitle Overlay --- */
     if (s.applied_sub_vis || (s.engine_ok && s.sub_active && s.sub_vi[0]))
         psvh_ui_later([=] { update_sub_ui(domain, panel_class, label_class, root_widget, menu_open); });
+    if (slot(R_MATCH) || (s.engine_ok && s.match && s.sub_active))
+        psvh_ui_later([=] { update_match(domain, widget_class, panel_class, label_class, root_widget, menu_open); });
+    const bool hide_items = menu_open || s.open;
+    if (items_pending() || (slot(R_SCREEN) && hide_items != s.items_hidden))
+        psvh_ui_later([=] { update_items(domain, widget_class, panel_class, label_class, root_widget, hide_items); });
 
     /* --- 3. Region Editor Shortcut (user-defined, off by default) & Controls --- */
     if (!pad_ok || menu_open || !s.engine_ok) {

@@ -26,7 +26,11 @@ int tm_cap_grab_rows(int y0, int y1);
  * where ow=max(1,w/s), oh=max(1,h/s)).  Caller holds the lock. */
 int tm_cap_grab_rgb(int x, int y, int w, int h, int s, uint8_t *rgb_out);
 
-/* Same, whole frame. */
+/* The rows [y0, y1) of the whole picture downscaled by s, written to their place
+ * in a buffer for the whole picture.  Costs only what those rows cost. */
+int tm_cap_grab_rgb_band(int y0, int y1, int s, uint8_t *whole_rgb);
+
+/* tm_cap_grab_rows for the whole frame. */
 int tm_cap_grab(void);
 
 /* Linear 8-bit luma, TM_PITCH x 1088, valid while locked. */
