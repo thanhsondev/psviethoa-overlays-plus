@@ -838,8 +838,10 @@ static int locate(void) {
     s_mdbg_mode = 0;
     s_last_verify_ms = cap_now_ms();
 
+    /* Remember what every slot holds now: a frozen buffer must not count as new. */
     s_newest = 0;
     memset(s_sig, 0, sizeof s_sig);
+    for (int i = 0; i < s_slots; i++) s_sig[i] = slot_signature(i);
     snprintf(s_status, sizeof s_status,
              "SceAvCapture pid %d, vùng 0x%lx, %d khung %dx%d (%s)", s_pid,
              (unsigned long)s_region, s_slots, s_cap_w, s_cap_h,

@@ -35,6 +35,7 @@
 
 #include "psvh_tile.h"
 #include "psvh_tile_assets.h"
+#include "psvh_menu_art.h"
 
 /* Giu nguyen ten nay du cong da doi sang 8386: day chi la ma dinh danh,
  * doi no se de lai mot tile cu da dang ky nam chet tren man hinh chinh. */
@@ -95,10 +96,9 @@ static int write_file(const char *path, const unsigned char *data,
   return ok;
 }
 
-int psvh_logo_install(const char *path) {
+static int install_png(const char *path, const unsigned char *png, unsigned len) {
   struct stat st;
-  if (stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
-      st.st_size == (off_t)psvh_icon_png_len)
+  if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == (off_t)len)
     return 0;
 
   /* Tao tung cap thu muc cha. */
@@ -110,7 +110,19 @@ int psvh_logo_install(const char *path) {
     ensure_directory(dir);
     *p = '/';
   }
-  return write_file(path, psvh_icon_png, psvh_icon_png_len);
+  return write_file(path, png, len);
+}
+
+int psvh_logo_install(const char *path) {
+  return install_png(path, psvh_icon_png, psvh_icon_png_len);
+}
+
+int psvh_menu_art_install(void) {
+  int a = install_png("/user/data/PSVIETHOA/menu_banner.png", psvh_menu_banner_png,
+                      psvh_menu_banner_png_len);
+  int b = install_png("/user/data/PSVIETHOA/menu_footer.png", psvh_menu_footer_png,
+                      psvh_menu_footer_png_len);
+  return a == 0 && b == 0 ? 0 : -1;
 }
 
 int psvh_tile_install_custom(const char *title_id, const unsigned char *icon,

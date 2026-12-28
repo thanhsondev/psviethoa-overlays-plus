@@ -4,9 +4,11 @@
 #include "config.hpp"
 #include "psvh_pad.hpp"
 #include "psvh_cheat_menu.hpp"
+#include "psvh_ui.hpp"
 #include "../common/log.h"
 #include "../common/bootstrap.h"
 #include "psvh_lang.h"
+#include "psvh_catalog.hpp"
 #include <cstdio>
 
 extern PayloadBootstrapArgs g_bargs;
@@ -65,28 +67,30 @@ static const char s_html_page[] = R"rawhtml(<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>PSVIETHOA OSD</title>
-<link rel="icon" type="image/png" href="data:image/png;base64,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">
+<meta name="theme-color" content="#100f20">
+<title>PSVietHoa · PS5</title>
+<link rel="icon" type="image/png" href="data:image/png;base64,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">
 <style>
 /* UI design system adapted from unslop by Damir Sokolovsky (@heydamir), CC BY 4.0 */
 :root {
-  --bg-deep: #0f0f10;
-  --bg-main: #141415;
-  --bg-card: #19191b;
-  --bg-card-hover: #232325;
-  --bg-raised: #232325;
-  --border-color: rgba(237, 237, 237, 0.08);
-  --border-strong: rgba(237, 237, 237, 0.16);
-  --accent: #e5b84b;
-  --accent-blue: #ededed;
-  --accent-glow: #ededed;
-  --accent-green: #4cc38a;
-  --danger: #e5484d;
-  --text-main: #ededed;
-  --text-sec: #a1a1a6;
-  --text-dim: #85858b;
-  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  color-scheme: dark;
+  --bg-deep: #100f20;
+  --bg-main: #0d0c18;
+  --bg-card: #19182d;
+  --bg-card-hover: #27243c;
+  --bg-raised: #302941;
+  --border-color: #35324c;
+  --border-strong: #57516e;
+  --accent: #ff90bd;
+  --accent-blue: #ffbf86;
+  --accent-glow: #ff90bd;
+  --accent-green: #79efcf;
+  --danger: #ff757e;
+  --text-main: #f9f7ff;
+  --text-sec: #d0cbdf;
+  --text-dim: #aaa5c2;
+  --ease-out: cubic-bezier(.18,.82,.22,1);
+  --font-sans: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
   --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -198,19 +202,18 @@ body {
 .tabpane { display: none; }
 .tabpane.on { display: block; }
 .tabpane > .card + .card { margin-top: 16px; }
+.tabpane[data-tab="overview"].on { display: flex; flex-direction: column; gap: 16px; }
+.ov-col { display: contents; }
+.ov-last { order: 1; }
 @media (min-width: 1000px) {
   .tabpane[data-tab="overview"].on {
-    display: grid;
-    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
-    gap: 16px;
-    align-items: start;
+    flex-direction: row;
+    align-items: flex-start;
   }
-  .tabpane[data-tab="overview"].on > .card:first-child {
-    grid-row: span 2;
-    position: sticky;
-    top: 16px;
-  }
-  .tabpane[data-tab="overview"].on > .card + .card { margin-top: 0; }
+  /* Two real columns. The PS5 browser lets a sticky grid item slide over the
+   * cards below it, so nothing inside the page body is pinned. */
+  .ov-col { display: flex; flex-direction: column; gap: 16px; flex: 1 1 0; min-width: 0; }
+  .ov-col:first-child { flex-grow: 1.05; }
 }
 
 .card {
@@ -323,25 +326,25 @@ body {
   letter-spacing: -0.01em;
   pointer-events: none;
 }
+#layoutSegment, #fontSegment { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); }
+#layoutSegment { grid-template-columns:repeat(5, minmax(0,1fr)); }
+#layoutSegment button, #fontSegment button { padding:10px 2px; white-space:normal; }
+@media(max-width:540px) {
+  #layoutSegment, #fontSegment { grid-template-columns:1fr 1fr; }
+}
+.hud-live {
+  display:flex; align-items:center; justify-content:space-between; gap:12px;
+  font-size:14px; font-weight:600; color:#7ceecf; font-variant-numeric:tabular-nums;
+  padding:12px 0; line-height:1.5;
+}
+.preview-container { background:linear-gradient(140deg,#152b44,#101b2d 55%,#0a1220); }
 .preview-overlay-bar {
-  position: absolute;
-  left: 0;
-  width: 100%;
-  display: flex;
-  align-items: center;
-  transition: top 160ms var(--ease-out), bottom 160ms var(--ease-out), left 160ms var(--ease-out), right 160ms var(--ease-out);
-  pointer-events: none;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
+  position:absolute; left:0; top:0; width:1920px; height:1080px;
+  transform-origin:top left; white-space:nowrap; pointer-events:none;
+  font-variant-numeric:tabular-nums; font-family:Arial,sans-serif;
 }
-.preview-metric {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 500;
-}
-.preview-metric-val { color: var(--text-main); }
-.preview-sep { color: rgba(237, 237, 237, 0.28); margin: 0 8px; }
+.preview-overlay-bar span { position:absolute; text-shadow:0 1px 3px #000; }
+.preview-overlay-bar i { position:absolute; display:block; }
 
 /* Metrics List & Reordering */
 .metrics-list { display: flex; flex-direction: column; gap: 8px; }
@@ -449,7 +452,7 @@ body {
 .lvl-btn.on {
   background: var(--bg-raised);
   color: var(--accent);
-  border-color: rgba(229, 184, 75, 0.45);
+  border-color: rgba(255, 144, 189, 0.45);
 }
 .lvl-btn:focus-visible, .lvl-btn:hover { border-color: var(--border-strong); outline: none; }
 .color-hex {
@@ -479,6 +482,8 @@ body {
   font-size: 14px;
   transition: border-color 150ms var(--ease-out);
 }
+.form-group>.hc-input { flex: none; width: 100%; }
+.action-bar[hidden] { display: none; }
 .hc-input::placeholder { color: var(--text-dim); }
 .hc-input:focus { outline: none; border-color: var(--border-strong); }
 .hc-bar .segment-group { flex: 0 0 auto; }
@@ -498,7 +503,7 @@ body {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
   transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out), border-color 150ms var(--ease-out), transform 120ms var(--ease-out);
 }
-.hc-btn:hover, .hc-btn:focus-visible { border-color: var(--border-strong); background: #2c2c2f; outline: none; }
+.hc-btn:hover, .hc-btn:focus-visible { border-color: var(--border-strong); background: var(--bg-card-hover); outline: none; }
 .hc-btn:active { transform: scale(0.98); }
 .hc-btn.primary {
   background: var(--text-main);
@@ -561,7 +566,7 @@ body {
 }
 .tm-layer { position: absolute; left: 0; top: 0; right: 0; bottom: 0; }
 .tm-box { position: absolute; border: 2px solid var(--accent-green); background: rgba(76, 195, 138, 0.12); cursor: move; touch-action: none; }
-.tm-box.sel { border-color: var(--accent); background: rgba(229, 184, 75, 0.12); }
+.tm-box.sel { border-color: var(--accent); background: rgba(255, 144, 189, 0.12); }
 .tm-box.off { border-style: dashed; border-color: var(--text-dim); background: rgba(133, 133, 139, 0.08); }
 .tm-chip {
   position: absolute; left: -2px; bottom: 100%; margin-bottom: 4px; background: var(--bg-deep);
@@ -598,7 +603,7 @@ body {
   gap: 8px 12px; align-items: center; background: var(--bg-deep);
   border: 1px solid var(--border-color); border-radius: 8px; padding: 12px;
 }
-.tm-row.sel { border-color: rgba(229, 184, 75, 0.5); }
+.tm-row.sel { border-color: rgba(255, 144, 189, 0.5); }
 .tm-row .order-badge { grid-area: num; }
 .tm-row .tm-name { grid-area: name; min-height: 36px; padding: 6px 10px; font-size: 14px; }
 .tm-row .switch { grid-area: on; }
@@ -672,7 +677,7 @@ body {
   transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out);
 }
 .tm-vcard:hover { border-color: var(--border-strong); background: var(--bg-raised); }
-.tm-vcard.on { border-color: rgba(229, 184, 75, 0.55); background: var(--bg-raised); }
+.tm-vcard.on { border-color: rgba(255, 144, 189, 0.55); background: var(--bg-raised); }
 .tm-vcard-info { min-width: 0; }
 .tm-vcard-name { font-weight: 500; font-size: 14px; color: var(--text-main); }
 .tm-vcard-desc { font-size: 12px; color: var(--text-dim); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -720,7 +725,7 @@ body {
 .tm-preset-card:hover { background: var(--bg-raised); border-color: var(--border-strong); }
 .tm-preset-card.on {
   background: var(--bg-raised);
-  border-color: rgba(229, 184, 75, 0.55);
+  border-color: rgba(255, 144, 189, 0.55);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 .tm-preset-card strong { font-size: 14px; font-weight: 600; color: var(--text-main); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -738,7 +743,7 @@ body {
 .dns-recent b { font: 500 11px var(--font-sans); padding: 2px 8px; border-radius: 4px; min-width: 48px; text-align: center; }
 .dns-recent .k1 b { background: rgba(229, 72, 77, 0.14); color: var(--danger); }
 .dns-recent .k0 b { background: rgba(76, 195, 138, 0.14); color: var(--accent-green); }
-.dns-recent .k2 b { background: rgba(229, 184, 75, 0.14); color: var(--accent); }
+.dns-recent .k2 b { background: rgba(255, 144, 189, 0.14); color: var(--accent); }
 .dns-recent span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .cheat-head { font-size: 14px; color: var(--text-main); padding: 8px 0 4px; line-height: 1.5; }
@@ -750,7 +755,7 @@ body {
 .cheat-name .nm { color: var(--text-main); overflow-wrap: anywhere; }
 .cheat-name .sub { font-size: 12px; color: var(--text-dim); }
 .cheat-master {
-  font-size: 11px; color: var(--accent); border: 1px solid rgba(229, 184, 75, 0.35);
+  font-size: 11px; color: var(--accent); border: 1px solid rgba(255, 144, 189, 0.35);
   border-radius: 4px; padding: 2px 6px; white-space: nowrap;
 }
 
@@ -819,22 +824,24 @@ input:checked + .slider:before { transform: translateX(20px); background-color: 
   font-variant-numeric: tabular-nums;
 }
 input[type="range"] {
-  -webkit-appearance: none;
-  width: 100%;
-  height: 6px;
-  background: var(--bg-deep);
-  border: 1px solid var(--border-color);
-  border-radius: 4px;
-  outline: none;
+  -webkit-appearance:none;
+  appearance:none;
+  width:100%;
+  height:32px;
+  cursor:pointer;
+  touch-action:pan-y;
+  background:linear-gradient(90deg,var(--accent) var(--level,0%),var(--border-strong) var(--level,0%)) center / 100% 5px no-repeat;
 }
 input[type="range"]::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  width: 16px;
-  height: 16px;
-  background: var(--text-main);
-  border-radius: 50%;
-  cursor: pointer;
-  border: 2px solid var(--bg-deep);
+  -webkit-appearance:none;
+  width:18px;
+  height:18px;
+  background:var(--accent);
+  border-radius:50%;
+  box-shadow:0 0 0 4px rgba(255,144,189,.15);
+}
+input[type="range"]::-moz-range-thumb {
+  width:18px;height:18px;border:0;border-radius:50%;background:var(--accent);
 }
 
 /* Sticky Action Bar & Quiet Danger Unload */
@@ -842,8 +849,10 @@ input[type="range"]::-webkit-slider-thumb {
   display: flex;
   gap: 12px;
   position: sticky;
-  bottom: 16px;
+  bottom: 0;
   z-index: 100;
+  background: var(--bg-main);
+  padding: 10px 0 14px;
 }
 .btn-save {
   flex: 2;
@@ -966,8 +975,8 @@ input[type="range"]::-webkit-slider-thumb {
 }
 .tm-badge-vh {
   display: inline-flex; align-items: center; gap: 4px;
-  background: rgba(229, 184, 75, 0.12); color: var(--accent);
-  border: 1px solid rgba(229, 184, 75, 0.30);
+  background: rgba(255, 144, 189, 0.12); color: var(--accent);
+  border: 1px solid rgba(255, 144, 189, 0.30);
   padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 500;
 }
 .tm-badge-cnt {
@@ -984,8 +993,8 @@ input[type="range"]::-webkit-slider-thumb {
   border: 1px solid var(--border-color); margin-right: 6px;
 }
 .tm-badge-src.vh {
-  background: rgba(229, 184, 75, 0.14); color: var(--accent);
-  border-color: rgba(229, 184, 75, 0.32);
+  background: rgba(255, 144, 189, 0.14); color: var(--accent);
+  border-color: rgba(255, 144, 189, 0.32);
 }
 .tm-badge-src.ok {
   background: rgba(76, 195, 138, 0.14); color: var(--accent-green);
@@ -1001,7 +1010,7 @@ input[type="range"]::-webkit-slider-thumb {
   background: var(--bg-deep); border: 1px solid var(--border-color);
 }
 .tm-prof-item.on {
-  background: var(--bg-raised); border-color: rgba(229, 184, 75, 0.45);
+  background: var(--bg-raised); border-color: rgba(255, 144, 189, 0.45);
 }
 .tm-prof-main { min-width: 0; flex: 1 1 auto; }
 .tm-prof-title { font-size: 14px; font-weight: 600; color: var(--text-main); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -1026,14 +1035,147 @@ input[type="range"]::-webkit-slider-thumb {
   font-variant-numeric: tabular-nums;
 }
 .tm-test-vi { font-size: 16px; font-weight: 600; color: var(--accent); margin: 8px 0; }
+
+/* PSVietHoa. The navigation stays in reach while a long voice list scrolls. */
+body {padding: 0 22px env(safe-area-inset-bottom); font-size:15px;}
+.container {max-width:1220px;}
+.header {padding:22px 0 4px;border:0;}
+.title-group h1 {font-size:23px;letter-spacing:-.6px;font-weight:700;}
+.title-group p {color:var(--text-sec);font-size:14px;}
+.psvh-mark {flex:none;object-fit:contain;}
+.status-pill {border:0;background:none;color:var(--accent-green);padding:0;}
+.status-dot {background:currentColor;}
+.tabbar {
+  position:sticky;top:0;z-index:15;display:grid;grid-template-columns:auto repeat(8,minmax(0,1fr)) auto;
+  border:0;border-radius:0;gap:4px;background:var(--bg-main);padding:6px 0 10px;overflow:visible;
+}
+.tabbar button {
+  display:flex;align-items:center;justify-content:center;flex-direction:column;gap:5px;min-width:0;
+  height:auto;min-height:64px;padding:7px 2px;color:var(--text-sec);border:0;
+  border-radius:13px;font-size:13px;letter-spacing:0;white-space:normal;line-height:1.25;
+}
+.tabbar button svg {width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;}
+.tabbar button.on {color:var(--accent);background:#382238;box-shadow:inset 0 -3px var(--accent);font-weight:650;}
+.tabbar button.on svg {stroke-width:2.15;}
+.tabbar .lr {margin-inline:5px;}
+.tabpane,.card,.grid-2>*,.form-group,.tm-sw,.tm-vgrid,.hc-bar,.tm-tools {min-width:0;}
+.card {border:0;border-radius:18px;padding:22px;}
+.card-header,.tm-tools,.tm-preset-card strong,.hc-bar,.tm-vbar,.tm-mtabs,.tm-pills,.hud-live {flex-wrap:wrap;}
+.card-title {font-size:18px;line-height:1.35;letter-spacing:-.25px;}
+.card-header>* {min-width:0;max-width:100%;}
+.card-header>div:first-child:not(:only-child) {flex:1 1 200px;}
+.tm-preset-card {border-radius:12px;gap:6px;}
+.tm-preset-card strong>span:first-child {font-size:14px;color:var(--text-main);}
+.tm-preset-card.on strong>span:first-child {color:var(--accent);}
+.tm-preset-card.on,.tm-vcard.on,.tm-prof-item.on {background:#332239;border-color:var(--accent);box-shadow:inset 3px 0 var(--accent);}
+.tm-preset-card strong {width:100%;gap:6px;}
+.tm-preset-card>span {font-size:13px;}
+.hc-btn.primary,.btn-save {color:var(--bg-deep);background:var(--accent);border-color:var(--accent);box-shadow:none;font-weight:700;}
+.hc-btn.primary:hover,.btn-save:hover {background:#ffb5d2;border-color:#ffb5d2;}
+.hc-input,.hc-btn,.tm-pill,.tm-mtab,.tm-vcard,.segment-btn {border-radius:10px;max-width:100%;}
+.tm-sw {padding:9px 0;}
+.tm-sw>span {font-size:14px;}
+.tm-vgrid {grid-template-columns:repeat(auto-fill,minmax(min(100%,250px),1fr));}
+.tm-tools {display:flex;gap:6px;max-width:100%;}
+.tm-stage,.preview-container {border-radius:13px;}
+.preview-container {background:#19182d url("data:image/webp;base64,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") center/cover;}
+.hud-live {padding-top:12px;}
+.form-val,.fan-live strong {font-variant-numeric:tabular-nums;}
+.form-label {gap:8px;}
+.fan-live div {border:0;border-radius:12px;}
+.fan-live small,.cheat-note {font-size:13px;line-height:1.5;}
+.tm-voice-studio {background:var(--bg-card);}
+.quick-voice {display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:10px;}
+.quick-voice>label {padding-right:10px;}
+.quick-voice select {min-height:44px;color:var(--accent-blue);}
+#tmSpeakText {width:100%;margin:12px 0 18px;}
+.voice-levels {display:grid;grid-template-columns:minmax(0,2fr) minmax(180px,1fr);gap:22px;}
+#tmSpeedPills {margin-top:8px;gap:5px;}
+#tmSpeedPills button {font-variant-numeric:tabular-nums;}
+#tmSpeedPills .on {color:var(--accent);background:#382238;border-color:var(--accent);}
+#tmSpeak {margin-left:auto;}
+.hc-btn:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,
+input:focus-visible + .slider {outline:2px solid var(--accent-blue);outline-offset:3px;}
+input[type="range"] {accent-color:var(--accent);}
+button,label.switch {touch-action:manipulation;}
+button, input, select, textarea, [id] {scroll-margin-top:100px;}
+@media(min-width:1000px) {
+  .tabpane[data-tab="tm"].on {display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:16px;align-items:start;}
+  .tabpane[data-tab="tm"].on>.card {grid-column:1/-1;margin-top:0;}
+  .tabpane[data-tab="tm"].on>.card:nth-child(3),.tabpane[data-tab="tm"].on>.card:nth-child(4){grid-column:auto;}
+}
+@media(max-width:960px) {
+  .tabbar .lr {display:none;}
+  .tabbar {grid-template-columns:repeat(8,minmax(0,1fr));}
+  .tabbar button {font-size:12px;}
+  .title-group p {display:none;}
+}
+@media(max-width:740px) {
+  body {padding-inline:12px;}
+  .container {gap:10px;}
+  .tabpane>.card+.card {margin-top:12px;}
+  .tabpane[data-tab="overview"].on {gap:12px;}
+  .header {gap:6px;padding-top:14px;}
+  .title-group {gap:10px!important;}
+  .psvh-mark {width:64px;height:auto;}
+  .title-group h1 {font-size:18px;}
+  .status-pill {font-size:12px;}
+  .tabbar {grid-template-columns:repeat(4,minmax(0,1fr));gap:2px;padding-block:4px 6px;}
+  .tabbar button {min-height:51px;padding:5px 0;gap:4px;font-size:12px;border-radius:9px;}
+  .tabbar button svg {width:19px;height:19px;}
+  .card {border-radius:15px;padding:15px;}
+  .card-header {margin-bottom:12px;gap:8px;}
+  .card-title {font-size:17px;}
+  .quick-voice {grid-template-columns:1fr auto;gap:8px;}
+  .quick-voice label,.quick-voice select {grid-column:1/-1;}
+  .voice-levels {grid-template-columns:minmax(0,1fr);gap:14px;}
+  .tm-preset-grid {gap:7px;}
+  .tm-preset-card {padding:11px 12px;min-height:46px;}
+  .tm-tools {width:100%;display:grid;grid-template-columns:1fr 1fr;}
+  .segment-group {flex-wrap:wrap;}
+  .segment-group .segment-btn {min-width:0;white-space:normal;overflow-wrap:anywhere;padding:8px 5px;}
+  #comboPicker .segment-btn,#editComboPicker .segment-btn {flex:1 0 auto;white-space:nowrap;overflow-wrap:normal;padding:8px 10px;}
+  .hc-btn {white-space:normal;overflow-wrap:anywhere;}
+  .fan-live {gap:8px;}
+  .fan-live div {padding:12px;}
+  .hc-input,.tm-select,textarea {font-size:16px;min-width:0;}
+  .tm-qr-wrap,.tm-key-box {padding:12px;}
+  .tm-prof-item {flex-wrap:wrap;}
+  .tm-prof-main {flex-basis:155px;}
+  #tmSpeedPills {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));}
+  #tmSpeak {grid-column:1/-1;margin:0;}
+  .grid-2 {grid-template-columns:minmax(0,1fr);}
+  button,input,select,textarea,[id] {scroll-margin-top:125px;}
+}
+@media(max-width:470px) {
+  .status-pill {display:none;}
+  .tabbar button {font-size:11.5px;}
+  .card-title {overflow-wrap:anywhere;}
+  .tm-key-stat,.tm-prof-sub,.cheat-note,.tm-ocr {overflow-wrap:anywhere;}
+}
+@media(max-height:540px) { .tabbar {position:static;} }
+@media(pointer:coarse) {
+  .hc-btn,.segment-btn,.tm-pill,.tm-mtab,.tm-vplay,.tm-select,.hc-input {min-height:44px;}
+  input[type="range"] {height:44px;}
+  .switch:after {content:"";position:absolute;inset:-10px 0;}
+  .tm-sw {min-height:48px;}
+}
+@media(prefers-reduced-motion:no-preference) {
+  @keyframes psvhReveal {from{opacity:.55;transform:translateY(9px)} to{opacity:1;transform:none}}
+  @keyframes psvhSelect {from{transform:translateY(3px)} to{transform:none}}
+  .tabpane.on {animation:psvhReveal 240ms var(--ease-out);}
+  .tabbar button.on svg {animation:psvhSelect 180ms var(--ease-out);}
+}
+@media(prefers-reduced-motion:reduce) {
+  *,*::before,*::after {animation:none!important;transition:none!important;scroll-behavior:auto!important;}
+}
 </style>
 </head>
 <body>
 <div class="container">
   <div class="header">
     <div class="title-group" style="display:flex;align-items:center;gap:14px">
-      <img src="data:image/png;base64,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" alt="PSVIETHOA"
-           style="width:40px;height:40px;border-radius:8px;flex:0 0 auto">
+      <img class="psvh-mark" src="data:image/png;base64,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" width="84" height="45" alt="">
       <div>
         <h1>PSVietHoa Overlays</h1>
         <p>Dịch game, thuyết minh giọng đọc và quản lý phần cứng trực tiếp trên PS5</p>
@@ -1045,32 +1187,90 @@ input[type="range"]::-webkit-slider-thumb {
     </div>
   </div>
 
-  <div class="tabbar" id="tabBar">
+  <nav class="tabbar" id="tabBar" aria-label="PSVietHoa">
     <span class="lr">L1</span>
-    <button type="button" class="on" data-tab="overview">Tổng quan</button>
-    <button type="button" data-tab="translate">Dịch game</button>
-    <button type="button" data-tab="tm">Thuyết minh</button>
-    <button type="button" data-tab="cheat">Cheat</button>
-    <button type="button" data-tab="metrics">Mục hiển thị</button>
-    <button type="button" data-tab="cooling">Làm mát</button>
-    <button type="button" data-tab="net">Mạng</button>
-    <button type="button" data-tab="system">Hệ thống</button>
+    <button type="button" class="on" data-tab="overview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Tổng quan</button>
+    <button type="button" data-tab="translate"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h12M9 3v2M5 9c1 3 4 6 7 7M13 5c0 5-5 11-10 12M12 21l5-12 5 12M14 17h6"/></svg>Dịch game</button>
+    <button type="button" data-tab="tm"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4m4-9v14m5-17v20m5-16v12m4-9v6"/></svg>Thuyết minh</button>
+    <button type="button" data-tab="cheat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5h8c3 0 4 2 5 6l1 6c.5 3-2 4-4 2l-3-3H9l-3 3c-2 2-4 1-4-2l1-6c1-4 2-6 5-6ZM6 10.5h4M8 8.5v4m7-1.5h.2m2-2h.2"/></svg>Cheat</button>
+    <button type="button" data-tab="metrics"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v14H3zM8 21h8M12 18v3M6 13l3-4 3 3 4-5 2 2"/></svg>Mục hiển thị</button>
+    <button type="button" data-tab="cooling"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0ZM10 10C7 6 8 2 12 2c6 0 .1 4.6 1 7.5M14 10C18 7 22 8 22 12c0 6-4.6.1-7.5 1M14 14C17 18 16 22 12 22c-6 0-.1-4.6-1-7.5M10 14C6 17 2 16 2 12c0-6 4.6-.1 7.5-1"/></svg>Làm mát</button>
+    <button type="button" data-tab="net"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8q10-9 20 0M5 12q7-6 14 0M8 16q4-4 8 0M11 20h2"/></svg>Mạng</button>
+    <button type="button" data-tab="system"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h6m4 0h8M3 12h11m4 0h3M3 18h3m4 0h11M13 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0M18 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0M10 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg>Hệ thống</button>
     <span class="lr">R1</span>
-  </div>
+  </nav>
 
   <div class="tabpane on" data-tab="overview">
+  <div class="ov-col">
   <!-- Live Screen Preview -->
   <div class="card">
     <div class="card-header">
       <div class="card-title">Xem trước trên màn hình PS5</div>
-      <div style="font-size: 13px; color: var(--text-dim);">Tỉ lệ 16:9</div>
+      <div style="font-size: 13px; color: var(--text-dim);">Mẫu 16:9</div>
     </div>
     <div class="preview-container" id="previewContainer">
-      <div class="preview-screen-label">PLAYSTATION 5</div>
+
       <div class="preview-overlay-bar" id="previewBar"></div>
+    </div>
+    <div class="hud-live">
+      <span id="hudLive">FPS --</span>
+      <label for="inputHud" style="margin-left:auto">HUD</label>
+      <label class="switch"><input type="checkbox" id="inputHud" checked aria-label="HUD"><span class="slider"></span></label>
     </div>
   </div>
 
+  <!-- Quick Gamepad Hub & Narration Service Mode (Overview) -->
+  <div class="card ov-last">
+    <div class="card-header">
+      <div class="card-title">Mở menu Cheat + Việt hóa bằng tay cầm</div>
+      <label class="switch" style="margin-left:auto;">
+        <input type="checkbox" id="inputCheatMenu">
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="cheat-note" id="padStatus" style="margin-top:0;"></div>
+    <div class="cheat-note" data-i18n-html="menuHowto" style="margin-top:0;">
+      Trong game, giữ tổ hợp này để mở menu chọn nhanh: <b>Cheat</b>, <b>Cài đặt Thuyết minh</b> hoặc <b>Chỉnh vùng trên TV</b>.
+      Nên tạm dừng game trước khi dùng menu vì game vẫn có thể nhận phím.
+    </div>
+    <div class="form-group" style="margin-top:12px;">
+      <div class="form-label">Tổ hợp nút mở menu</div>
+      <div class="segment-group" id="comboPicker" style="flex-wrap:wrap;"></div>
+    </div>
+    <div class="form-group" style="margin-top:12px;">
+      <div class="form-label">
+        Phải giữ bao lâu mới mở
+        <span class="form-val" id="cheatHoldVal">0,8 giây</span>
+      </div>
+      <input type="range" id="inputCheatHold" aria-label="Thời gian giữ phím" min="0" max="3000" step="100" value="800">
+    </div>
+    <div class="form-group" style="margin-top:12px;">
+      <div class="form-label">
+        Phím tắt chỉnh vùng dịch
+        <span class="form-val" id="editComboVal">Đang tắt</span>
+      </div>
+      <div class="segment-group" id="editComboPicker" style="flex-wrap:wrap;"></div>
+      <div class="cheat-note" id="editComboNote"></div>
+    </div>
+    <div class="form-group" style="margin-top:12px;">
+      <div class="form-label">
+        Thời gian giữ phím chỉnh vùng
+        <span class="form-val" id="editHoldVal">1,0 giây</span>
+      </div>
+      <input type="range" id="inputEditHold" aria-label="Thời gian giữ phím chỉnh vùng" min="0" max="3000" step="100" value="1000">
+    </div>
+    <div class="tm-sw" style="margin-top:14px;border-top:1px solid rgba(255,255,255,.08);border-bottom:0;padding-top:14px;">
+      <div>
+        <div style="font-weight:600;">Dịch và thuyết minh</div>
+        <div class="cheat-note tm-stage-text" style="margin-top:2px;">Đang hỏi PS5…</div>
+      </div>
+      <label class="switch"><input type="checkbox" id="tmSvcOverview" checked><span class="slider"></span></label>
+    </div>
+  </div>
+
+  </div>
+
+  <div class="ov-col">
   <!-- Screen Position -->
   <div class="card">
     <div class="card-header">
@@ -1081,6 +1281,16 @@ input[type="range"]::-webkit-slider-thumb {
       <div class="segment-group" id="layoutSegment">
         <button type="button" class="segment-btn active" data-val="0">Cột dọc</button>
         <button type="button" class="segment-btn" data-val="1">Hàng ngang</button>
+        <button type="button" class="segment-btn" data-val="2">Hai cột</button>
+        <button type="button" class="segment-btn" data-val="3">Chỉ FPS</button>
+        <button type="button" class="segment-btn" data-val="4">Thanh sát mép</button>
+      </div>
+      <label class="form-label" style="margin-top:14px">Kiểu chữ FPS</label>
+      <div class="segment-group" id="fontSegment">
+        <button type="button" class="segment-btn" data-val="0">Thường</button>
+        <button type="button" class="segment-btn" data-val="1">Đậm</button>
+        <button type="button" class="segment-btn" data-val="2">Cổ điển</button>
+        <button type="button" class="segment-btn" data-val="3">Số điện tử</button>
       </div>
     </div>
     <div class="grid-2">
@@ -1104,14 +1314,14 @@ input[type="range"]::-webkit-slider-thumb {
           <span>Lề ngang</span>
           <span class="form-val" id="valOffsetX">24 px</span>
         </div>
-        <input type="range" id="inputOffsetX" min="0" max="400" step="4" value="24">
+        <input type="range" id="inputOffsetX" aria-label="Lề ngang" min="0" max="400" step="4" value="24">
       </div>
       <div class="form-group">
         <div class="form-label">
           <span>Lề dọc</span>
           <span class="form-val" id="valOffsetY">0 px</span>
         </div>
-        <input type="range" id="inputOffsetY" min="0" max="200" step="2" value="0">
+        <input type="range" id="inputOffsetY" aria-label="Lề dọc" min="0" max="200" step="2" value="0">
       </div>
     </div>
   </div>
@@ -1127,21 +1337,21 @@ input[type="range"]::-webkit-slider-thumb {
           <span>Cỡ chữ</span>
           <span class="form-val" id="valFontSize">18 pt</span>
         </div>
-        <input type="range" id="inputFontSize" min="12" max="32" step="1" value="18">
+        <input type="range" id="inputFontSize" aria-label="Cỡ chữ HUD" min="10" max="48" step="1" value="28">
       </div>
       <div class="form-group">
         <div class="form-label">
           <span>Chiều cao dòng</span>
           <span class="form-val" id="valBarHeight">34 px</span>
         </div>
-        <input type="range" id="inputBarHeight" min="24" max="56" step="2" value="34">
+        <input type="range" id="inputBarHeight" aria-label="Chiều cao dòng" min="20" max="80" step="1" value="34">
       </div>
       <div class="form-group">
         <div class="form-label">
           <span>Độ mờ của nền</span>
           <span class="form-val" id="valBgOpacity">70%</span>
         </div>
-        <input type="range" id="inputBgOpacity" min="0" max="100" step="5" value="70">
+        <input type="range" id="inputBgOpacity" aria-label="Độ đậm nền HUD" min="0" max="100" step="5" value="70">
       </div>
       <div class="form-group">
         <label class="form-label">Màu nền (mặc định tắt)</label>
@@ -1157,40 +1367,7 @@ input[type="range"]::-webkit-slider-thumb {
     </div>
   </div>
 
-  <!-- Quick Gamepad Hub & Narration Service Mode (Overview) -->
-  <div class="card">
-    <div class="card-header">
-      <div class="card-title">Mở menu Cheat + Việt hóa bằng tay cầm</div>
-      <label class="switch" style="margin-left:auto;">
-        <input type="checkbox" id="inputCheatMenu">
-        <span class="slider"></span>
-      </label>
-    </div>
-    <div class="cheat-note" id="padStatus" style="margin-top:0;"></div>
-    <div class="cheat-note" data-i18n-html="menuHowto" style="margin-top:0;">
-      Trong game, giữ tổ hợp này để mở menu chọn nhanh: <b>Cheat</b>, <b>Cài đặt Thuyết minh</b> hoặc <b>Chỉnh vùng trên TV</b>.
-      Khi mở menu tay cầm tự khóa khỏi game để nhân vật không bị di chuyển.
-    </div>
-    <div class="form-group" style="margin-top:12px;">
-      <div class="form-label">Tổ hợp nút mở menu</div>
-      <div class="segment-group" id="comboPicker" style="flex-wrap:wrap;"></div>
-    </div>
-    <div class="form-group" style="margin-top:12px;">
-      <div class="form-label">
-        Phải giữ bao lâu mới mở
-        <span class="form-val" id="cheatHoldVal">0,8 giây</span>
-      </div>
-      <input type="range" id="inputCheatHold" min="0" max="3000" step="100" value="800">
-    </div>
-    <div class="tm-sw" style="margin-top:14px;border-top:1px solid rgba(255,255,255,.08);border-bottom:0;padding-top:14px;">
-      <div>
-        <div style="font-weight:600;">Chế độ Thuyết minh AI (OCR + Giọng đọc)</div>
-        <div class="cheat-note" id="tmSvcStatusOv" style="margin-top:2px;">Tắt khi không cần đọc phụ đề để giải phóng 100% CPU/RAM cho game.</div>
-      </div>
-      <label class="switch"><input type="checkbox" id="tmSvcOverview" checked><span class="slider"></span></label>
-    </div>
   </div>
-
   </div>
 
   <div class="tabpane" data-tab="metrics">
@@ -1219,16 +1396,15 @@ input[type="range"]::-webkit-slider-thumb {
     <div class="fan-live">
       <div><small>Nhiệt SoC</small><b id="fanSocNow">--</b></div>
       <div><small>Nhiệt CPU</small><b id="fanCpuNow">--</b></div>
-      <div><small>Quạt đang giữ SoC</small><b id="fanServo">--</b></div>
+      <div><small>Mục tiêu SoC</small><b id="fanServo">--</b></div>
       <div><small>Tốc độ quạt</small><b id="fanPctNow">--</b></div>
     </div>
 
+    <div id="fanActual" role="status" class="hud-live">--</div>
     <p data-i18n-html="fanExplain" style="font-size:13px;color:var(--text-sec);line-height:1.6;margin-bottom:12px">
-      Mục tiêu là <b>nhiệt CPU</b> — đúng số hiện trên HUD. Overlay theo dõi CPU mỗi giây:
-      CPU <b>chạm mục tiêu</b> thì ép quạt chạy mạnh, CPU <b>xuống dưới mục tiêu 3&deg;</b>
-      thì nhả quạt về cho máy tự lo ngay. PS5 không cho đặt thẳng tốc độ quạt, và bộ
-      điều khiển của máy tự giữ quạt mạnh thêm vài giây sau khi nhiệt đã xuống.
-      Tắt công tắc là trả mục tiêu gốc lại cho hệ thống.
+      Chọn <b>ngưỡng CPU</b> rồi bấm <b>Lưu và áp dụng lên PS5</b>. Khi CPU chạm ngưỡng,
+      overlay yêu cầu tăng làm mát. Khi CPU giảm 3°C dưới ngưỡng hoặc mất tín hiệu cảm biến,
+      overlay yêu cầu trả quạt về hệ thống. PS5 quyết định tốc độ quay thực tế.
     </p>
 
     <div class="fan-wrap">
@@ -1246,12 +1422,12 @@ input[type="range"]::-webkit-slider-thumb {
         </div>
       </div>
       <div class="fan-now" id="fanState">Đang để hệ thống tự điều chỉnh</div>
-      <input type="range" id="inputFanTarget" min="50" max="91" step="1" value="70"
+      <input type="range" id="inputFanTarget" aria-label="Ngưỡng nhiệt độ CPU" min="50" max="91" step="1" value="70"
              style="width:100%;margin-top:8px">
       <div class="fan-scale">
-        <span>50° &middot; Quạt mạnh, máy mát</span>
-        <span>70° &middot; Cân bằng</span>
-        <span>91° &middot; Quạt êm, máy nóng</span>
+        <span>50°C</span>
+        <span>70°C</span>
+        <span>91°C</span>
       </div>
     </div>
   </div>
@@ -1329,18 +1505,16 @@ input[type="range"]::-webkit-slider-thumb {
   <div class="card">
     <div class="card-header">
       <div>
-        <div class="card-title">Dịch game Việt hóa offline &amp; AI online</div>
-        <div class="cheat-note" id="tmSvcStatusTr" style="margin-top:4px;">Chạy độc lập 100% trên PS5, không cần PC hay ứng dụng thứ ba.</div>
+        <div class="card-title">Bạn muốn PS5 làm gì?</div>
+        <div class="cheat-note tm-stage-text" style="margin-top:4px;" aria-live="polite">Đang hỏi PS5…</div>
       </div>
-      <label class="switch" style="margin-left:auto;">
-        <input type="checkbox" id="tmSvcTranslate" checked>
-        <span class="slider"></span>
-      </label>
     </div>
+    <div class="tm-preset-grid tm-modes"></div>
+    <div class="cheat-note">Mọi thứ chạy ngay trên PS5, không cần mạng. Thay đổi được lưu ngay, lần sau bật máy vẫn giữ nguyên.</div>
     <div class="tm-qr-wrap">
       <img class="tm-qr-img" id="tmQrImg" src="/api/qr.svg" alt="Mã QR cấu hình điện thoại">
       <div class="tm-qr-meta">
-        <div style="font-size:13px;color:var(--text-sec);">Quét mã QR bằng điện thoại cùng Wi-Fi để chọn 223 hồ sơ game và lưu API key</div>
+        <div style="font-size:13px;color:var(--text-sec);">Quét mã để mở trang này trên điện thoại cùng Wi-Fi. Không bắt buộc: menu trên TV cũng có các mục chính.</div>
         <div class="tm-qr-url" id="tmQrUrl">http://127.0.0.1:8386/#translate</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
           <button type="button" class="hc-btn primary" id="tmShowQrTv">Hiện mã QR trên TV</button>
@@ -1349,10 +1523,10 @@ input[type="range"]::-webkit-slider-thumb {
       </div>
     </div>
     <div class="fan-live" style="margin-bottom:0;">
-      <div><small>Hồ sơ game</small><b id="tmCntGames">223 game</b></div>
-      <div><small>Câu đang nạp</small><b id="tmCntLines">0 câu</b></div>
-      <div><small>Khớp Việt hóa</small><b id="tmCntHits">0</b></div>
-      <div><small>Dịch online</small><b id="tmCntOnline">0</b></div>
+      <div><small>Game có trong danh sách</small><b id="tmCntGames">223 game</b></div>
+      <div><small>Câu của game này</small><b id="tmCntLines">0 câu</b></div>
+      <div><small>Lấy từ câu có sẵn</small><b id="tmCntHits">0</b></div>
+      <div><small>AI vừa dịch</small><b id="tmCntLocal">0</b></div>
     </div>
   </div>
 
@@ -1360,10 +1534,10 @@ input[type="range"]::-webkit-slider-thumb {
   <div class="card">
     <div class="card-header">
       <div>
-        <div class="card-title">Kho 223 hồ sơ game ps5tiengviet</div>
+        <div class="card-title">Câu dịch sẵn theo game</div>
         <div class="cheat-note" id="tmActiveGameBanner" style="margin-top:4px;">Đang tải danh sách hồ sơ game…</div>
       </div>
-      <button type="button" class="hc-btn" id="tmProfAuto" style="margin-left:auto;">Tự nhận theo game</button>
+      <button type="button" class="hc-btn" id="tmProfAuto" style="margin-left:auto;">Tự chọn theo game</button>
     </div>
     <div class="hc-bar" style="margin-bottom:8px;">
       <input type="text" class="hc-input" id="tmProfSearch" placeholder="Tìm game (God of War, GTA VI, Wukong, RDR2, Sekiro, PPSA…)" autocomplete="off">
@@ -1376,7 +1550,7 @@ input[type="range"]::-webkit-slider-thumb {
     <div class="tm-prof-list" id="tmProfList"></div>
     <div class="tm-key-box">
       <div class="form-label" style="margin-bottom:8px;">
-        <span>Nạp thêm gói câu Việt hóa riêng (file <code>.tsv</code>, mỗi dòng <code>Tiếng Anh[TAB]Tiếng Việt</code>)</span>
+        <span>Thêm câu dịch của bạn (tệp <code>.tsv</code>, mỗi dòng: <code>Tiếng Anh[TAB]Tiếng Việt</code>)</span>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
         <input type="file" id="tmTsvFile" accept=".tsv,.txt" style="font-size:13px;color:var(--text-sec);max-width:260px;">
@@ -1386,93 +1560,48 @@ input[type="range"]::-webkit-slider-thumb {
     </div>
   </div>
 
-  <!-- 3. Nguồn Dịch Online trực tiếp trên PS5 & Cấu hình API Key -->
+  <!-- 3. Local translation -->
   <div class="card">
     <div class="card-header">
-      <div class="card-title">Nguồn dịch online &amp; API key</div>
-      <span class="form-val" id="tmHttpBadge" style="margin-left:auto;color:var(--accent-green);">HTTPS PS5 sẵn sàng</span>
+      <div class="card-title">AI dịch trên PS5</div>
+      <span class="form-val" id="tmModelBadge" style="margin-left:auto;"></span>
     </div>
-    <div class="form-group">
-      <div class="form-label">Chế độ dịch</div>
-      <div class="segment-group" id="tmTrModeSeg">
-        <button type="button" class="segment-btn active" data-mode="2">Việt hóa + Dịch online</button>
-        <button type="button" class="segment-btn" data-mode="1">Chỉ Việt hóa offline</button>
-        <button type="button" class="segment-btn" data-mode="0">Tắt dịch · Game sẵn Việt</button>
+    <div class="tm-switches">
+      <div class="tm-sw">
+        <span>Dùng AI cho câu chưa có sẵn</span>
+        <label class="switch"><input type="checkbox" id="tmAi" aria-label="Dùng AI cho câu chưa có sẵn" checked><span class="slider"></span></label>
+      </div>
+    </div>
+    <div class="cheat-note">PS5 tìm trong câu có sẵn và câu đã lưu trước, không thấy mới dùng AI. Tắt AI thì câu lạ không được dịch.</div>
+    <div class="form-group" style="margin-top:16px;">
+      <div class="form-label">Cách xưng hô</div>
+      <div class="tm-pills" id="tmStylePills">
+        <button type="button" class="tm-pill on" data-style="0">Tự nhiên</button>
+        <button type="button" class="tm-pill" data-style="1">Cha / con</button>
+        <button type="button" class="tm-pill" data-style="2">Ta / ngươi</button>
+        <button type="button" class="tm-pill" data-style="3">Tôi / bạn</button>
       </div>
     </div>
     <div class="form-group" style="margin-top:16px;">
-      <div class="form-label">Nhà cung cấp AI (PS5 gọi HTTPS giữ kết nối Keep-Alive, tự lưu cache offline)</div>
-      <div class="tm-pills" id="tmProviderPills">
-        <button type="button" class="tm-pill on" data-pv="auto">Tự động (AI → Google Free)</button>
-        <button type="button" class="tm-pill" data-pv="gemini">Google Gemini</button>
-        <button type="button" class="tm-pill" data-pv="groq">Groq Cloud</button>
-        <button type="button" class="tm-pill" data-pv="custom">DeepSeek / OpenAI / OpenRouter</button>
-        <button type="button" class="tm-pill" data-pv="google_free">Google Free (không cần key)</button>
-      </div>
+      <label class="form-label" for="tmExtraPrompt">Đổi từ AI hay dịch sai</label>
+      <input type="text" class="hc-input" id="tmExtraPrompt" maxlength="600" placeholder="kiếm=thanh gươm;vàng=kim tệ">
+      <div class="cheat-note">Viết từ=từ thay thế, cách nhau bằng dấu chấm phẩy, tối đa 16 cặp. Phân biệt chữ hoa và chữ thường.</div>
     </div>
+    <span class="cheat-note" id="tmLastTrErr" style="margin:0;"></span>
+  </div>
 
-    <div class="tm-key-box">
-      <div class="form-label">
-        <span><b>Google Gemini API key</b> — hiểu bối cảnh nhân vật &amp; từ điển 223 game</span>
-        <span class="tm-key-stat empty" id="tmGeminiStat">Chưa đặt key</span>
-      </div>
-      <div class="hc-bar" style="margin:8px 0;">
-        <input type="password" class="hc-input" id="tmGeminiKey" placeholder="Dán mã API key Google Gemini vào đây (để trống nếu giữ nguyên)" autocomplete="off">
-        <button type="button" class="hc-btn" id="tmGeminiClear">Xoá key</button>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <span style="font-size:12px;color:var(--text-dim);">Model:</span>
-        <input type="text" class="hc-input" id="tmGeminiModel" value="gemini-3.5-flash-lite" style="max-width:220px;min-height:32px;padding:4px 10px;font-size:13px;">
-        <button type="button" class="tm-pill" data-gm="gemini-3.5-flash-lite">3.5-flash-lite</button>
-        <button type="button" class="tm-pill" data-gm="gemini-3.5-flash">3.5-flash</button>
-        <button type="button" class="tm-pill" data-gm="gemini-3.8-flash">3.8-flash</button>
+  <!-- Saved machine translations -->
+  <div class="card">
+    <div class="card-header">
+      <div>
+        <div class="card-title">Câu đã lưu</div>
+        <div class="cheat-note" id="tmSavedText" style="margin-top:4px;" aria-live="polite">Đang hỏi PS5…</div>
       </div>
     </div>
-
-    <div class="tm-key-box">
-      <div class="form-label">
-        <span><b>Groq Cloud API key</b> — độ trễ thấp</span>
-        <span class="tm-key-stat empty" id="tmGroqStat">Chưa đặt key</span>
-      </div>
-      <div class="hc-bar" style="margin:8px 0;">
-        <input type="password" class="hc-input" id="tmGroqKey" placeholder="Dán mã gsk_... vào đây" autocomplete="off">
-        <button type="button" class="hc-btn" id="tmGroqClear">Xoá key</button>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <span style="font-size:12px;color:var(--text-dim);">Model:</span>
-        <input type="text" class="hc-input" id="tmGroqModel" value="llama-3.3-70b-versatile" style="max-width:230px;min-height:32px;padding:4px 10px;font-size:13px;">
-        <button type="button" class="tm-pill" data-gqm="llama-3.3-70b-versatile">llama-3.3-70b</button>
-        <button type="button" class="tm-pill" data-gqm="llama-3.1-8b-instant">llama-3.1-8b</button>
-      </div>
-    </div>
-
-    <div class="tm-key-box">
-      <div class="form-label">
-        <span><b>DeepSeek / OpenAI / OpenRouter</b> — chuẩn <code>/v1/chat/completions</code></span>
-        <span class="tm-key-stat empty" id="tmCustomStat">Chưa đặt key</span>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0;">
-        <button type="button" class="tm-pill" data-cep="https://api.deepseek.com" data-cmd="deepseek-chat">Mẫu DeepSeek</button>
-        <button type="button" class="tm-pill" data-cep="https://api.openai.com/v1" data-cmd="gpt-4.1-mini">Mẫu OpenAI</button>
-        <button type="button" class="tm-pill" data-cep="https://openrouter.ai/api/v1" data-cmd="google/gemini-3.5-flash-lite">Mẫu OpenRouter</button>
-      </div>
-      <div class="grid-2" style="gap:8px;margin-bottom:8px;">
-        <input type="text" class="hc-input" id="tmCustomEndpoint" placeholder="https://api.deepseek.com">
-        <input type="text" class="hc-input" id="tmCustomModel" placeholder="deepseek-chat">
-      </div>
-      <div class="hc-bar" style="margin:0;">
-        <input type="password" class="hc-input" id="tmCustomKey" placeholder="Dán mã sk-... vào đây" autocomplete="off">
-        <button type="button" class="hc-btn" id="tmCustomClear">Xoá key</button>
-      </div>
-    </div>
-
-    <div class="form-group" style="margin-top:16px;">
-      <div class="form-label">Quy tắc dịch bổ sung (tuỳ chọn)</div>
-      <input type="text" class="hc-input" id="tmExtraPrompt" placeholder="Ví dụ: Xưng hô cha - con, giữ nguyên tên địa danh và vũ khí...">
-    </div>
-    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:16px;">
-      <button type="button" class="hc-btn primary" id="tmSaveApiBtn">Lưu cấu hình dịch &amp; API key</button>
-      <span class="cheat-note" id="tmLastTrErr" style="margin:0;"></span>
+    <div class="cheat-note">Câu AI đã dịch được lưu vào PS5 để lần sau hiện ngay. Xóa nếu bạn thấy câu dịch sai, AI sẽ dịch lại. Câu có sẵn theo game không bị xóa.</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
+      <button type="button" class="hc-btn" id="tmSavedClear" disabled>Xóa câu của game này</button>
+      <button type="button" class="hc-btn" id="tmSavedClearAll" disabled>Xóa tất cả</button>
     </div>
   </div>
 
@@ -1483,30 +1612,26 @@ input[type="range"]::-webkit-slider-thumb {
     </div>
     <div class="tm-switches">
       <div class="tm-sw">
-        <span>Hiện phụ đề tiếng Việt trực tiếp trên màn hình TV</span>
-        <label class="switch"><input type="checkbox" id="tmSubEnabled" checked><span class="slider"></span></label>
-      </div>
-      <div class="tm-sw">
-        <span>Đè trực tiếp lên hộp chữ gốc của game (tắt = thanh phụ đề đáy màn hình)</span>
+        <span>Đặt đè lên chữ gốc của game (tắt: đặt ở cuối màn hình)</span>
         <label class="switch"><input type="checkbox" id="tmSubCover"><span class="slider"></span></label>
       </div>
       <div class="tm-sw">
-        <span>Hiện kèm câu gốc phía trên câu tiếng Việt</span>
+        <span>Hiện thêm câu gốc ở phía trên</span>
         <label class="switch"><input type="checkbox" id="tmSubShowSrc"><span class="slider"></span></label>
       </div>
     </div>
     <div class="grid-2" style="margin-top:16px;">
       <div class="form-group">
-        <div class="form-label"><span>Cỡ chữ phụ đề TV</span><span class="form-val" id="tmSubSizeVal">32 px</span></div>
-        <input type="range" id="tmSubSize" min="20" max="54" step="1" value="32">
+        <div class="form-label"><span>Cỡ chữ</span><span class="form-val" id="tmSubSizeVal">32 px</span></div>
+        <input type="range" id="tmSubSize" aria-label="Cỡ chữ phụ đề" min="20" max="54" step="1" value="32">
       </div>
       <div class="form-group">
-        <div class="form-label"><span>Độ đậm nền hộp chữ</span><span class="form-val" id="tmSubBgVal">78%</span></div>
-        <input type="range" id="tmSubBg" min="0" max="100" step="2" value="78">
+        <div class="form-label"><span>Nền đen (100% là đen kịt)</span><span class="form-val" id="tmSubBgVal">100%</span></div>
+        <input type="range" id="tmSubBg" aria-label="Độ đậm nền phụ đề" min="0" max="100" step="5" value="100">
       </div>
       <div class="form-group">
-        <div class="form-label"><span>Vị trí dọc trên TV (Y)</span><span class="form-val" id="tmSubYVal">928 px</span></div>
-        <input type="range" id="tmSubY" min="580" max="1020" step="4" value="928">
+        <div class="form-label"><span>Vị trí: cao hay thấp</span><span class="form-val" id="tmSubYVal">928 px</span></div>
+        <input type="range" id="tmSubY" aria-label="Vị trí dọc của phụ đề" min="580" max="1020" step="4" value="928">
       </div>
       <div class="form-group">
         <div class="form-label"><span>Màu chữ phụ đề</span><span class="form-val" id="tmSubColorVal">#FFFFFF</span></div>
@@ -1524,7 +1649,7 @@ input[type="range"]::-webkit-slider-thumb {
   <!-- 5. Kiểm tra dịch & Compare Text 1:1 trực tiếp trên PS5 -->
   <div class="card">
     <div class="card-header">
-      <div class="card-title">Kiểm tra dịch &amp; Compare text 1:1 trên PS5</div>
+      <div class="card-title">Thử dịch một câu</div>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;" id="tmSamplePills">
       <button type="button" class="tm-pill" data-sample="New Story">Mẫu menu: New Story</button>
@@ -1536,10 +1661,10 @@ input[type="range"]::-webkit-slider-thumb {
       <input type="text" class="hc-input" id="tmTestInput" value="Kratos: Boy, stay close. The woods ahead are not safe." placeholder="Nhập câu thoại hoặc câu OCR cần kiểm tra trên PS5...">
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
-      <button type="button" class="hc-btn primary" id="tmBtnTrTest">Dịch thử &amp; hiện lên TV</button>
-      <button type="button" class="hc-btn" id="tmBtnTrSpeak">Dịch &amp; đọc giọng</button>
-      <button type="button" class="hc-btn" id="tmBtnCmpTest">Compare text 1:1</button>
-      <button type="button" class="hc-btn" id="tmBtnCmpSuite">Chạy 8 bài kiểm tra trên PS5</button>
+      <button type="button" class="hc-btn primary" id="tmBtnTrTest">Dịch thử và hiện lên TV</button>
+      <button type="button" class="hc-btn" id="tmBtnTrSpeak">Dịch và đọc</button>
+      <button type="button" class="hc-btn" id="tmBtnCmpTest">Tìm trong câu có sẵn</button>
+      <button type="button" class="hc-btn" id="tmBtnCmpSuite">Tự kiểm tra</button>
     </div>
     <div class="tm-test-out" id="tmTestOut" hidden></div>
   </div>
@@ -1551,33 +1676,50 @@ input[type="range"]::-webkit-slider-thumb {
   <div class="card">
     <div class="card-header" style="margin-bottom:8px;">
       <div>
-        <div class="card-title">Thuyết minh giọng đọc AI trên PS5</div>
-        <div class="cheat-note" id="tmSvcStatus" style="margin-top:4px;">Tắt công tắc tổng sẽ đóng hẳn tiến trình engine, giải phóng 100% CPU/RAM cho game.</div>
+        <div class="card-title">Bạn muốn PS5 làm gì?</div>
+        <div class="cheat-note tm-stage-text" style="margin-top:4px;" aria-live="polite">Đang hỏi PS5…</div>
       </div>
-      <div style="display:flex;align-items:center;gap:12px;margin-left:auto;">
-        <span class="form-val" id="tmHwBadge" style="color:var(--text-dim);">PS5</span>
-        <label class="switch">
-          <input type="checkbox" id="tmSvcMain" checked>
-          <span class="slider"></span>
-        </label>
-      </div>
+      <span class="form-val" id="tmHwBadge" style="color:var(--text-dim);margin-left:auto;">PS5</span>
     </div>
-    <div class="form-label" style="margin-top:8px;">Chế độ thuyết minh nhanh</div>
-    <div class="tm-preset-grid" id="tmNarrationPresets">
-      <button type="button" class="tm-preset-card" data-np="vi_ready">
-        <strong><span>Game đã sẵn tiếng Việt</span><span class="tm-badge-cnt">0 ms</span></strong>
-        <span>Đọc thẳng chữ tiếng Việt trên màn hình sang giọng nói, bỏ qua bước dịch và tự ẩn hộp phụ đề đè.</span>
-      </button>
-      <button type="button" class="tm-preset-card on" data-np="tr_voice">
-        <strong><span>Thuyết minh kèm dịch game</span><span class="tm-badge-vh">Việt hóa + AI</span></strong>
-        <span>Dịch phụ đề ngoại ngữ qua kho Việt hóa hoặc AI online rồi vừa hiện phụ đề TV vừa đọc giọng nói.</span>
-      </button>
-      <button type="button" class="tm-preset-card" data-np="sub_only">
-        <strong><span>Chỉ hiện phụ đề dịch</span><span class="tm-badge-src" style="margin:0;">Tắt giọng</span></strong>
-        <span>Chỉ hiển thị phụ đề tiếng Việt trên màn hình TV, tắt phát âm thanh giọng đọc.</span>
-      </button>
-    </div>
+    <div class="tm-preset-grid tm-modes"></div>
   </div>
+
+  <section class="card tm-voice-studio" aria-labelledby="tmVoiceLabel">
+    <div class="quick-voice">
+      <label class="card-title" id="tmVoiceLabel" for="tmVoice">Giọng đọc</label>
+      <select class="hc-input tm-select" id="tmVoice" disabled></select>
+      <button type="button" class="hc-btn primary" id="tmSpeakTest">Nghe thử</button>
+      <button type="button" class="hc-btn" id="tmStop">Dừng</button>
+    </div>
+    <input type="text" class="hc-input" id="tmSpeakText" maxlength="300" aria-label="Đọc thử giọng" value="Xin chào, đây là giọng đọc thuyết minh trực tiếp trên PlayStation 5.">
+    <div class="voice-levels">
+      <div class="form-group">
+        <div class="form-label">
+          <span>Tốc độ đọc</span>
+          <span class="form-val" id="tmSpeedVal">1.00×</span>
+        </div>
+        <div class="tm-pills" id="tmSpeedPills" style="margin-bottom:8px;">
+          <button type="button" class="tm-pill" data-spd="1">100%</button>
+          <button type="button" class="tm-pill" data-spd="1.25">125%</button>
+          <button type="button" class="tm-pill" data-spd="1.5">150%</button>
+          <button type="button" class="tm-pill" data-spd="1.75">175%</button>
+          <button type="button" class="tm-pill" data-spd="2">200%</button>
+          <button type="button" class="tm-pill" data-spd="2.5">250%</button>
+          <button type="button" class="hc-btn" id="tmSpeak">Đọc lại</button>
+        </div>
+        <input type="range" id="tmSpeed" aria-label="Tốc độ đọc" min="0.5" max="2.5" step="0.05" value="1">
+        <div class="cheat-note" style="margin-top:6px;">Thử giọng Trà Đá ở 125–150% cho hội thoại nhanh. Khi còn câu chờ, tốc độ từ 100% có thể tự tăng tối đa 25%, giới hạn 250%.</div>
+        <div class="cheat-note" id="tmSpeechStats" aria-live="polite"></div>
+      </div>
+      <div class="form-group">
+        <div class="form-label">
+          <span>Âm lượng giọng đọc</span>
+          <span class="form-val" id="tmVolumeVal">100%</span>
+        </div>
+        <input type="range" id="tmVolume" aria-label="Âm lượng giọng đọc" min="0" max="300" step="5" value="100">
+      </div>
+    </div>
+  </section>
 
   <!-- 2. Vùng đọc chữ trên màn hình -->
   <div class="card">
@@ -1608,63 +1750,30 @@ input[type="range"]::-webkit-slider-thumb {
   <!-- 3. Cài đặt nhận dạng & Tốc độ đọc -->
   <div class="card">
     <div class="card-header">
-      <div class="card-title">Nhận dạng &amp; tốc độ đọc</div>
+      <div class="card-title">Nhận dạng chữ</div>
     </div>
     <div class="tm-switches">
       <div class="tm-sw">
-        <span>Quét và nhận dạng chữ trên màn hình tự động</span>
-        <label class="switch"><input type="checkbox" id="tmEnabled"><span class="slider"></span></label>
+        <span>Bỏ tên nhân vật ở đầu câu (ví dụ “Kratos:”)</span>
+        <label class="switch"><input type="checkbox" id="tmSkipSpeaker" aria-label="Bỏ qua tên nhân vật" checked><span class="slider"></span></label>
       </div>
       <div class="tm-sw">
-        <span>Phát giọng đọc thuyết minh qua TV / tai nghe</span>
-        <label class="switch"><input type="checkbox" id="tmTtsEnabled" checked><span class="slider"></span></label>
-      </div>
-      <div class="tm-sw">
-        <span>Không đọc tên nhân vật ở đầu câu (Tên: lời thoại)</span>
-        <label class="switch"><input type="checkbox" id="tmSkipSpeaker" checked><span class="slider"></span></label>
-      </div>
-      <div class="tm-sw">
-        <span>Hiện viền khung vùng đọc trên màn hình TV</span>
-        <label class="switch"><input type="checkbox" id="tmDebug"><span class="slider"></span></label>
+        <span>Hiện khung vùng đọc trên TV</span>
+        <label class="switch"><input type="checkbox" id="tmDebug" aria-label="Hiện khung vùng đọc"><span class="slider"></span></label>
       </div>
     </div>
     <div class="grid-2" style="margin-top:16px;">
-      <div class="form-group" style="grid-column:1 / -1;">
-        <div class="form-label">
-          <span>Tốc độ đọc</span>
-          <span class="form-val" id="tmSpeedVal">1.00×</span>
-        </div>
-        <div class="tm-pills" id="tmSpeedPills" style="margin-bottom:8px;">
-          <button type="button" class="tm-pill" data-spd="1">100%</button>
-          <button type="button" class="tm-pill" data-spd="1.25">125%</button>
-          <button type="button" class="tm-pill" data-spd="1.5">150%</button>
-          <button type="button" class="tm-pill" data-spd="1.75">175%</button>
-          <button type="button" class="tm-pill" data-spd="2">200%</button>
-          <button type="button" class="tm-pill" data-spd="2.5">250%</button>
-          <button type="button" class="hc-btn" id="tmSpeak" style="margin-left:auto;">Đọc lại</button>
-          <button type="button" class="hc-btn" id="tmStop">Dừng</button>
-        </div>
-        <input type="range" id="tmSpeed" min="0.5" max="2.5" step="0.05" value="1">
-      </div>
       <div class="form-group">
         <div class="form-label">
-          <span>Âm lượng giọng đọc</span>
-          <span class="form-val" id="tmVolumeVal">80%</span>
+          <span>Chỉ nhận chữ rõ từ mức</span>
+          <span class="form-val" id="tmConfVal">0.68</span>
         </div>
-        <input type="range" id="tmVolume" min="0" max="100" step="1" value="80">
+        <input type="range" id="tmConf" aria-label="Độ tin cậy OCR tối thiểu" min="0.3" max="0.99" step="0.01" value="0.68">
       </div>
       <div class="form-group">
-        <div class="form-label">
-          <span>Độ tin cậy OCR tối thiểu</span>
-          <span class="form-val" id="tmConfVal">0.80</span>
-        </div>
-        <input type="range" id="tmConf" min="0.5" max="0.99" step="0.01" value="0.8">
+        <div class="form-label">Chờ chữ hiện xong (mili giây)</div>
+        <input type="number" id="tmStable" aria-label="Chờ chữ đứng yên (ms)" class="hc-input" min="0" max="350" step="10" value="60">
       </div>
-      <div class="form-group">
-        <div class="form-label">Chờ chữ đứng yên (ms)</div>
-        <input type="number" id="tmStable" class="hc-input" min="0" max="3000" step="50" value="250">
-      </div>
-      <select id="tmVoice" hidden></select>
     </div>
   </div>
 
@@ -1690,10 +1799,6 @@ input[type="range"]::-webkit-slider-thumb {
       <input type="text" class="hc-input" id="tmVoiceSearch" placeholder="Tìm tên, vùng miền, phong cách…" style="max-width:280px;">
     </div>
     <div class="tm-vgrid" id="tmVoiceGrid"></div>
-    <div class="hc-bar" style="margin-top:16px;margin-bottom:0;">
-      <input type="text" class="hc-input" id="tmSpeakText" maxlength="300" value="Xin chào, đây là giọng đọc thuyết minh trực tiếp trên PlayStation 5.">
-      <button type="button" class="hc-btn primary" id="tmSpeakTest">Nghe thử</button>
-    </div>
   </div>
 
   <!-- 5. Tình trạng hệ thống & Nhật ký -->
@@ -1701,7 +1806,6 @@ input[type="range"]::-webkit-slider-thumb {
     <div class="card-header">
       <div class="card-title">Tình trạng hệ thống &amp; nhật ký</div>
       <div class="tm-tools" style="margin-left:auto;">
-        <button type="button" class="hc-btn" id="tmQuit">Đóng tiến trình</button>
         <button type="button" class="hc-btn" id="tmClearLog">Xoá nhật ký</button>
       </div>
     </div>
@@ -1820,6 +1924,100 @@ let LANG = 'vi';
 let LANG_SETTING_LOADED = 'auto';
 
 const EN = {
+  /* translation and narration */
+  'Dịch và thuyết minh': 'Translation and narration',
+  'Đang hỏi PS5…': 'Asking the PS5…',
+  'Bạn muốn PS5 làm gì?': 'What should the PS5 do?',
+  'Mọi thứ chạy ngay trên PS5, không cần mạng. Thay đổi được lưu ngay, lần sau bật máy vẫn giữ nguyên.': 'Everything runs on the PS5, no internet needed. Changes are saved right away and kept for next time.',
+  'Quét mã để mở trang này trên điện thoại cùng Wi-Fi. Không bắt buộc: menu trên TV cũng có các mục chính.': 'Scan to open this page on a phone on the same Wi-Fi. Optional: the TV menu has the main settings too.',
+  'Game có trong danh sách': 'Games in the list',
+  'Câu của game này': 'Lines for this game',
+  'Lấy từ câu có sẵn': 'From ready-made lines',
+  'AI vừa dịch': 'Translated by AI',
+  'Câu dịch sẵn theo game': 'Ready-made lines by game',
+  'Tự chọn theo game': 'Choose by game',
+  'AI dịch trên PS5': 'AI translation on the PS5',
+  'Dùng AI cho câu chưa có sẵn': 'Use AI for lines that are not ready-made',
+  'PS5 tìm trong câu có sẵn và câu đã lưu trước, không thấy mới dùng AI. Tắt AI thì câu lạ không được dịch.': 'The PS5 looks in the ready-made and saved lines first and uses AI only for the rest. Without AI, unknown lines are not translated.',
+  'Cách xưng hô': 'Form of address',
+  'Tự nhiên': 'Natural',
+  'Cha / con': 'Father / child',
+  'Ta / ngươi': 'Archaic',
+  'Tôi / bạn': 'Neutral',
+  'Đổi từ AI hay dịch sai': 'Replace words the AI gets wrong',
+  'Viết từ=từ thay thế, cách nhau bằng dấu chấm phẩy, tối đa 16 cặp. Phân biệt chữ hoa và chữ thường.': 'Write word=replacement, separated by semicolons, up to 16 pairs. Case matters.',
+  'Câu đã lưu': 'Saved lines',
+  'Câu AI đã dịch được lưu vào PS5 để lần sau hiện ngay. Xóa nếu bạn thấy câu dịch sai, AI sẽ dịch lại. Câu có sẵn theo game không bị xóa.': 'Lines the AI translated are saved on the PS5 and shown at once next time. Delete them if a translation is wrong and the AI will redo it. Ready-made lines stay.',
+  'Xóa câu của game này': 'Delete this game\'s lines',
+  'Xóa tất cả': 'Delete all',
+  'Đặt đè lên chữ gốc của game (tắt: đặt ở cuối màn hình)': 'Place over the game\'s own text (off: bottom of the screen)',
+  'Hiện thêm câu gốc ở phía trên': 'Also show the original line above',
+  'Nền đen (100% là đen kịt)': 'Black background (100% is solid)',
+  'Vị trí: cao hay thấp': 'Position: higher or lower',
+  'Thử dịch một câu': 'Try a translation',
+  'Dịch thử và hiện lên TV': 'Translate and show on TV',
+  'Dịch và đọc': 'Translate and read',
+  'Tìm trong câu có sẵn': 'Search ready-made lines',
+  'Tự kiểm tra': 'Self-check',
+  'Bỏ tên nhân vật ở đầu câu (ví dụ “Kratos:”)': 'Skip the character name at the start (such as “Kratos:”)',
+  'Hiện khung vùng đọc trên TV': 'Show the reading area on the TV',
+  'Chỉ nhận chữ rõ từ mức': 'Only accept text at least this clear',
+  'Chờ chữ hiện xong (mili giây)': 'Wait for the text to finish (milliseconds)',
+  'Chưa lưu: hãy chọn một chế độ để bật trước': 'Not saved: choose a mode to switch on first',
+  'Đã đổi nhưng PS5 không lưu được. Kiểm tra dung lượng trống.': 'Changed, but the PS5 could not save it. Check free space.',
+  'Chỉ phụ đề': 'Subtitles only',
+  'Chỉ giọng đọc': 'Voice only',
+  'Game có sẵn tiếng Việt': 'Vietnamese game',
+  'Tắt': 'Off',
+  'Hiện phụ đề tiếng Việt và đọc thành tiếng.': 'Shows Vietnamese subtitles and reads them aloud.',
+  'Hiện phụ đề tiếng Việt, không đọc.': 'Shows Vietnamese subtitles, no voice.',
+  'Đọc bản dịch thành tiếng, không hiện phụ đề.': 'Reads the translation aloud, no subtitles.',
+  'Game đã có phụ đề tiếng Việt: chỉ đọc thành tiếng.': 'The game has Vietnamese subtitles: only read them.',
+  'Dịch và đọc đang tắt, bộ nhớ trả hết cho game.': 'Translation and voice are off. The game gets all the memory.',
+  'Chưa liên lạc được với PSVietHoa. Nạp lại tệp ELF trên PS5.': 'PSVietHoa does not answer. Load the ELF file on the PS5 again.',
+  'Đang tắt. Chọn một chế độ để bật.': 'Off. Choose a mode to switch on.',
+  'Đang khởi động, chờ vài giây…': 'Starting, a few seconds…',
+  'Đang cài dữ liệu dịch mới, không cần mạng…': 'Installing new translation data, no network needed…',
+  'Thiếu tệp đọc chữ. Chép lại thư mục models/ocr.': 'Text reader missing. Copy models/ocr again.',
+  'Đang nạp câu dịch sẵn của game…': 'Loading ready-made lines for this game…',
+  'Tệp AI thiếu hoặc hỏng. Chép lại thư mục models/mt.': 'AI file missing or damaged. Copy models/mt again.',
+  'Vào game để bắt đầu.': 'Start a game to begin.',
+  'Đang chờ game vào cảnh…': 'Waiting for the game to show a scene…',
+  'Đang nạp AI dịch…': 'Loading the AI translator…',
+  'Đang nạp giọng đọc…': 'Loading the voice…',
+  'Không lưu được câu mới. Kiểm tra dung lượng PS5.': 'New lines cannot be saved. Check free space.',
+  'Sẵn sàng đọc.': 'Ready to read.',
+  'Vừa lưu câu mới. Đã lưu {n} câu.': 'Saved a new line. {n} lines saved.',
+  'Sẵn sàng: {a} câu có sẵn, {n} câu đã lưu.': 'Ready: {a} built-in lines, {n} saved.',
+  'Sẵn sàng: AI dịch trên PS5, {n} câu đã lưu.': 'Ready: on-device AI, {n} lines saved.',
+  'Game này chưa có câu dịch sẵn. Hãy bật AI dịch.': 'No built-in lines for this game. Turn the AI on.',
+  'Đang tắt…': 'Switching off…',
+  'Đang bật, chờ vài giây…': 'Switching on, a few seconds…',
+  'Chưa đổi được chế độ. Thử lại sau vài giây.': 'The mode did not change. Try again in a few seconds.',
+  'Chế độ': 'Mode',
+  'Đã bật': 'Switched on',
+  'Bật một chế độ để xem số câu đã lưu.': 'Switch on a mode to see the saved lines.',
+  'Chưa có câu nào.': 'None yet.',
+  'Game này: {n} câu. Tất cả: {a} câu của {g} game.': 'This game: {n} lines. In total: {a} lines from {g} games.',
+  'Xóa câu đã lưu của mọi game? AI sẽ dịch lại khi gặp.': 'Delete the saved lines of every game? The AI translates them again when needed.',
+  'Xóa câu đã lưu của game này? AI sẽ dịch lại khi gặp.': 'Delete the saved lines of this game? The AI translates them again when needed.',
+  'Đã xóa {n} câu': '{n} lines deleted',
+  'Không xóa được câu đã lưu': 'Could not delete the saved lines',
+  'Cần cập nhật tm_engine.elf': 'tm_engine.elf needs an update',
+  'Thiếu tệp AI': 'AI file missing',
+  'Không nạp được AI': 'The AI did not load',
+  'Đã nạp': 'Loaded',
+  'Có sẵn, nạp khi cần': 'Available, loads when needed',
+  'Vào game, PS5 sẽ tự chọn câu dịch phù hợp.': 'Start a game and the PS5 picks the matching lines.',
+  '{n} câu có sẵn': '{n} ready-made lines',
+  'chưa có câu sẵn, dùng AI': 'no ready-made lines, uses AI',
+  'Lỗi gần nhất': 'Last error',
+  'Đang tắt hoặc đang khởi động': 'Off or starting',
+  'Chưa có hình. Chọn một chế độ và vào game.': 'No picture yet. Choose a mode and start a game.',
+  'Câu có sẵn': 'Ready-made',
+  'Chưa dịch': 'Not translated',
+  'Phụ đề tiếng Việt trên màn hình TV': 'Vietnamese subtitles on the TV',
+  'Màu chữ phụ đề': 'Text colour',
   'Bảng điều khiển lớp hiển thị trên màn hình PS5': 'On-screen overlay control panel for PS5',
   'Đang chạy trong SceShellUI': 'Running inside SceShellUI',
   'Tổng quan': 'Overview',
@@ -1828,6 +2026,19 @@ const EN = {
   'Hệ thống': 'System',
   'Xem trước trên màn hình PS5': 'PS5 screen preview',
   'Kiểu xếp': 'Layout',
+  'Mẫu 16:9': 'Sample 16:9', 'Hai cột': 'Two columns', 'Chỉ FPS': 'FPS only', 'Thanh sát mép': 'Edge bar',
+  'Kiểu chữ FPS': 'FPS font', 'Thường': 'Regular', 'Đậm': 'Bold',
+  'Cổ điển': 'Classic', 'Số điện tử': 'Digital', 'Mục tiêu SoC': 'SoC target',
+  'Nhiệt CPU': 'CPU temperature', 'Nhiệt SoC': 'SoC temperature', 'Tốc độ quạt': 'Fan speed',
+  'Chờ ngưỡng CPU': 'Waiting for CPU threshold', 'Đang làm mát': 'Extra cooling active',
+  'Giới hạn hệ thống': 'System limit', 'Mất tín hiệu cảm biến': 'Sensor unavailable',
+  'Chưa xác nhận được mức quạt': 'Fan setting unverified',
+  'Đang thử trả quạt về hệ thống': 'Retrying system restore',
+  'Dữ liệu màn hình': 'Display flips', 'Tệp FPS': 'FPS file',
+  'Chưa có dữ liệu': 'No data', 'Không kết nối': 'Disconnected',
+  'Chưa lưu': 'Unsaved', 'Đã áp dụng, chưa xác nhận lưu vào máy.': 'Applied. Storage not confirmed.',
+  'Cấu hình đã đổi hoặc đang bận. Tải lại trang.': 'Settings changed or busy. Reload this page.',
+  'Không tải được cấu hình. Tải lại trang.': 'Could not load settings. Reload this page.',
   'Mạng': 'Network',
   'Chặn DNS': 'DNS blocking',
   'TRẠNG THÁI': 'STATUS',
@@ -1935,6 +2146,13 @@ const EN = {
   'Tổ hợp nút': 'Button combo',
   'Phải giữ bao lâu mới mở': 'Hold time before it opens',
   '0,8 giây': '0.8 s',
+  '1,0 giây': '1.0 s',
+  'Đang tắt': 'Off',
+  'Phím tắt chỉnh vùng dịch': 'Region editor shortcut',
+  'Thời gian giữ phím chỉnh vùng': 'Hold time for the region editor',
+  'Trùng với tổ hợp mở menu nên sẽ không chạy. Hãy chọn tổ hợp khác.': 'Same as the menu combo, so it will not work. Pick another one.',
+  'Tổ hợp một nút rất dễ bấm nhầm khi chơi. Nên chọn từ hai nút trở lên.': 'A single button is easy to hit by accident. Use two or more.',
+  'Chọn tổ hợp mà game của bạn không dùng, vì game vẫn nhận phím. Bấm thêm nút khác khi đang giữ thì không mở. Muốn không đụng gameplay, chỉnh vùng ngay trên trang này ở tab Thuyết minh.': 'Pick a combo your game does not use, because the game still receives it. Pressing any extra button cancels it. To avoid gameplay entirely, edit the regions on this page in the Narration tab.',
   'Gỡ lớp hiển thị khỏi bộ nhớ': 'Unload the overlay from memory',
   'Gỡ hẳn module ra khỏi bộ nhớ của SceShellUI, xoá chữ trên màn hình và trả lại cổng mạng. Gỡ xong có thể nạp bản ELF mới mà không phải khởi động lại máy.':
     'Fully removes the module from SceShellUI memory, clears the on-screen text and frees the network port. Afterwards you can load a new ELF without rebooting.',
@@ -2017,6 +2235,7 @@ const EN = {
   'Cài đặt thuyết minh': 'Narration settings',
   'Bật thuyết minh': 'Enable narration',
   'Khung vùng (debug trên màn hình)': 'Region frames (on-screen debug)',
+  'Nhận dạng chữ': 'Text recognition',
   'Giọng đọc': 'Voice',
   'Tốc độ đọc': 'Speech rate',
   'Âm lượng': 'Volume',
@@ -2075,12 +2294,8 @@ const EN_HTML = {
     'When a version has several files the cheat engine uses <b>.json</b> first, then <b>.shn</b>, ' +
     'then <b>.mc4</b>; two files with the same extension share one name, so only one can be kept.',
   fanExplain:
-    'The target is the <b>CPU temperature</b> — the same number shown on the HUD. The overlay ' +
-    'checks the CPU every second: when the CPU <b>reaches the target</b> it forces the fan up, and ' +
-    'when the CPU drops <b>3&deg; below the target</b> it hands the fan straight back to the console. ' +
-    'The PS5 does not let you set the fan speed directly, and its own controller keeps the fan ' +
-    'fast for a few seconds after the temperature has dropped. ' +
-    'Turning the switch off gives the original target back to the system.',
+    'Choose a <b>CPU threshold</b> and save. At the threshold the overlay requests extra cooling. ' +
+    'At 3°C below the threshold or on sensor loss it requests system control. The PS5 sets the actual speed.',
   cheatHowto:
     'Copy cheat files into <b>/data/PSVIETHOA/cheat</b>, named ' +
     '<b>&lt;TITLEID&gt;_&lt;version&gt;.json</b> (or <b>.shn</b>, <b>.mc4</b>) — ' +
@@ -2132,6 +2347,10 @@ function applyI18n() {
     const lead = n.__vi.match(/^\s*/)[0], trail = n.__vi.match(/\s*$/)[0];
     n.nodeValue = LANG === 'en' ? lead + EN[i18nKey(n.__vi)] + trail : n.__vi;
   }
+  document.querySelectorAll('[aria-label]').forEach(el => {
+    if (el.__viAria === undefined) el.__viAria = el.getAttribute('aria-label');
+    el.setAttribute('aria-label', t(el.__viAria));
+  });
   document.querySelectorAll('[title]').forEach(el => {
     if (el.__viTitle === undefined) el.__viTitle = el.getAttribute('title');
     el.setAttribute('title', t(el.__viTitle));
@@ -2177,32 +2396,15 @@ const METRIC_DEFS = {
 let currentConfig = {
   enabled: true,
   pos_v: 0,
-  pos_h: 0,
-  offset_x: 24,
-  offset_y: 0,
-  font_size: 18,
-  bar_height: 34,
-  layout: 0,
-  fan_auto: false,
-  fan_target: 70,
-  bg_visible: false,
-  bg_color: '#000000',
-  bg_opacity: 0.70,
-  order: ['fps', 'cpu', 'load', 'cclk', 'gpu', 'gclk', 'ram', 'vram', 'ssd', 'fan', 'pwr', 'ip'],
-  metrics: {
-    fps:  { enabled: true, color: '#FFEB3B', value_color: '#FFD93D', value_auto: true },
-    cpu:  { enabled: true, color: '#66FF66', value_color: '#FFD93D', value_auto: true },
-    load: { enabled: true, color: '#FFA726', value_color: '#FFD93D', value_auto: true },
-    cclk: { enabled: true, color: '#80D8FF', value_color: '#FFD93D', value_auto: true },
-    gpu:  { enabled: true, color: '#B366FF', value_color: '#FFD93D', value_auto: true },
-    gclk: { enabled: true, color: '#EA80FC', value_color: '#FFD93D', value_auto: true },
-    ram:  { enabled: true, color: '#FFB34D', value_color: '#FFD93D', value_auto: true },
-    vram: { enabled: true, color: '#E040FB', value_color: '#FFD93D', value_auto: true },
-    ssd:  { enabled: true, color: '#00E5FF', value_color: '#FFD93D', value_auto: true },
-    fan:  { enabled: true, color: '#33E0FF', value_color: '#FFD93D', value_auto: true },
-    pwr:  { enabled: true, color: '#FF5252', value_color: '#FFD93D', value_auto: true },
-    ip:   { enabled: true, color: '#76FF03', value_color: '#FFD93D', value_auto: true }
-  }
+  pos_h: 1,
+  offset_x: 12, offset_y: 0, font_size: 20, bar_height: 28, hud_font: 0, layout: 4,
+  fan_auto: false, fan_target: 70, bg_visible: true, bg_color: '#000000', bg_opacity: 0.55,
+  order: Object.keys(METRIC_DEFS), metrics: {}
+};
+for (const k of currentConfig.order) currentConfig.metrics[k] = {
+  enabled:['fps','cpu','gpu','fan'].includes(k),
+  color:({cpu:'#9FE390',gpu:'#CAB2FF',fan:'#FFC578'})[k] || '#68D4FF',
+  value_color:k === 'fps' ? '#7CEECF' : '#F4F9FF', value_auto:true
 };
 
 /* Muc tu doi mau so lieu theo muc nhiet / tai, va chu tren nut bat/tat. */
@@ -2345,142 +2547,99 @@ function renderMetricsList() {
   });
 }
 
+// Mirror hud::arrange in scene units, then scale the entire canvas including the text.
 function updatePreview() {
   const bar = document.getElementById('previewBar');
   const preview = document.getElementById('previewContainer');
-  const pw = preview.clientWidth;
-  const ph = preview.clientHeight;
-  const scale = pw / 1920.0;
-
-  // Background styling
-  const r = parseInt(currentConfig.bg_color.slice(1, 3), 16) || 0;
-  const g = parseInt(currentConfig.bg_color.slice(3, 5), 16) || 0;
-  const b = parseInt(currentConfig.bg_color.slice(5, 7), 16) || 0;
-  bar.style.backgroundColor = currentConfig.bg_visible
-    ? `rgba(${r}, ${g}, ${b}, ${currentConfig.bg_opacity})`
-    : 'transparent';
-
-  /* PSVIETHOA: OSD gio xep COT DOC, moi muc mot dong — khung xem truoc
-     phai dung cung cach tinh nhu build_hud() ben payload, neu khong nhin
-     o day mot kieu ma tren TV mot kieu. */
-  /* Chieu cao dong phai tinh tu co chu DA BI CHAN SAN, khong phai tu ti le
-     tho: khung hep lai thi co chu dung o 8px nhung rowH van tut xuong 6 nen
-     cac dong de len nhau. */
-  const previewFont = Math.max(9, currentConfig.font_size * scale);
-  const rowH = previewFont * 1.3;
-  const shown = currentConfig.order.filter(k => currentConfig.metrics[k].enabled);
-  const horizontal = (currentConfig.layout | 0) === 1;
-  bar.style.display = 'block';
-  bar.style.width = 'auto';
-  bar.style.height = horizontal ? 'auto' : `${rowH * shown.length}px`;
-  bar.style.maxWidth = horizontal
-    ? `${Math.max(400, 1920 - 2 * currentConfig.offset_x) * scale}px` : 'none';
-  bar.style.padding = '0';
-
-  // Vertical position
-  if (currentConfig.pos_v === 1) {
-    bar.style.top = 'auto';
-    bar.style.bottom = `${currentConfig.offset_y * scale}px`;
-  } else {
-    bar.style.bottom = 'auto';
-    bar.style.top = `${currentConfig.offset_y * scale}px`;
+  const c = currentConfig, fs = c.font_size;
+  bar.textContent = '';
+  if (!c.enabled || !preview.clientWidth) return;
+  const keys = c.layout === 3 ? ['fps'] : c.order.filter(k => c.metrics[k].enabled);
+  if (!keys.length) return;
+  bar.style.transform = 'scale(' + preview.clientWidth / 1920 + ')';
+  bar.style.fontSize = fs + 'px';
+  bar.style.lineHeight = '1.28';
+  bar.style.fontWeight = [400,700,900,700][c.hud_font] || 700;
+  bar.style.fontStyle = c.hud_font === 2 ? 'italic' : 'normal';
+  const edge = c.layout === 4, strip = c.layout === 1 || edge;
+  const ox = edge ? 8 : Math.min(400, Math.max(0,c.offset_x));
+  const available = 1920 - 2*ox, gap = 0.35*fs, gutter = 0.80*fs;
+  const lengths = {fps:3,cpu:5,load:5,cclk:9,gpu:5,gclk:9,ram:10,vram:7,ssd:5,fan:5,pwr:6,ip:15};
+  const items = keys.map(k => ({k, title:METRIC_DEFS[k].name.length*fs*0.70, value:lengths[k]*fs*0.60}));
+  const width = (list, prop) => Math.max(0, ...list.map(i => i[prop]));
+  const cols = [items.filter((_,i) => !(i%2)),items.filter((_,i) => i%2)];
+  const grid = c.layout === 2 && cols.reduce((w,col) =>
+    w + width(col,'title') + width(col,'value') + gap,gutter) <= available;
+  const widths = [0];
+  let row = 0;
+  items.forEach((it,i) => {
+    const col = grid ? cols[i%2] : items;
+    it.dx = (strip ? it.title : width(col,'title')) + gap;
+    const w = it.dx + (strip ? it.value : width(col,'value'));
+    if (!strip) row = grid ? Math.floor(i/2) : i;
+    else if (widths[row] && widths[row]+gutter+w > available) row++;
+    it.row = row;
+    it.x = widths[row] ? widths[row]+gutter : 0;
+    widths[row] = it.x+w;
+  });
+  const rowH = edge ? 1.28*fs : Math.max(1.28*fs, c.bar_height), h = widths.length*rowH, w = Math.max(...widths);
+  const align = c.pos_h / 2;
+  const x = ox + (available-w)*align, inset = edge ? 0 : Math.max(0, Math.min(200,c.offset_y,1080-h));
+  const y = c.pos_v ? 1080-h-inset : inset;
+  function place(tag, x, y, color, text, w, h) {
+    const el = document.createElement(tag);
+    el.style.left = x+'px'; el.style.top = y+'px';
+    if (tag === 'i') {
+      el.style.backgroundColor = color;
+      el.style.width = w+'px'; el.style.height = h+'px';
+    } else { el.style.color = color; el.textContent = text; }
+    bar.appendChild(el);
+    return el;
   }
-
-  // Canh ngang: bam trai / giua / phai dung nhu payload
-  const scaledX = currentConfig.offset_x * scale;
-  if (currentConfig.pos_h === 1) {
-    bar.style.left = '50%'; bar.style.right = 'auto';
-    bar.style.transform = 'translateX(-50%)';
-  } else if (currentConfig.pos_h === 2) {
-    bar.style.left = 'auto'; bar.style.right = `${scaledX}px`;
-    bar.style.transform = 'none';
-  } else {
-    bar.style.left = `${scaledX}px`; bar.style.right = 'auto';
-    bar.style.transform = 'none';
+  if (c.bg_visible) {
+    place('i',edge ? x-8 : x-12,edge ? y : y-6,c.bg_color,'',edge ? w+16 : w+24,edge ? h : h+12).style.opacity = c.bg_opacity;
   }
-
-  const fontSize = previewFont;
-  bar.style.fontSize = `${fontSize}px`;
-
-  // Moi muc mot dong: [nhan] [gia tri], hai cot thang hang
-  bar.innerHTML = '';
-  /* He so 0.70 la do rong ky tu cua phong tren PS5; trinh duyet PC dung
-     phong khac nen tinh theo do se hep va chu de phu len nhau. Dung don vi
-     `ch` cua chinh phong dang ve moi khop. */
-  const labelCh = Math.max(...shown.map(k => METRIC_DEFS[k].name.length), 1);
-  if (horizontal) {
-    /* Chia dong y het build_hud_horizontal() ben payload (do rong uoc tinh
-       theo co chu tren PS5), roi moi dong canh trai / giua / phai. Nho vay
-       cho xuong dong o day trung cho xuong dong tren TV. */
-    const H_LEN = { fps: 3, cpu: 5, load: 5, cclk: 8, gpu: 5, gclk: 8, ram: 9,
-                    vram: 6, ssd: 5, fan: 5, pwr: 5, ip: 13 };
-    const fs = currentConfig.font_size;
-    const maxW = Math.max(400, 1920 - 2 * currentConfig.offset_x);
-    const lines = [[]];
-    let cursor = 0;
-    shown.forEach((key) => {
-      const w = METRIC_DEFS[key].name.length * fs * 0.72 + fs * 0.40 + (H_LEN[key] || 5) * fs * 0.66;
-      if (cursor > 0 && cursor + fs * 1.20 + w > maxW) { lines.push([]); cursor = 0; }
-      if (cursor > 0) cursor += fs * 1.20;
-      lines[lines.length - 1].push(key);
-      cursor += w;
-    });
-    bar.style.whiteSpace = 'nowrap';
-    /* Dung DUNG ti le (khong chan 9px nhu kieu doc), neu khong chu to hon
-       ti le that va dong tran ra ngoai khung. */
-    const hFont = fs * scale;
-    const hRow = hFont * 1.3;
-    bar.style.fontSize = `${hFont}px`;
-    lines.forEach((keys) => {
-      const line = document.createElement('div');
-      line.style.cssText = `display:flex;align-items:baseline;height:${hRow}px;line-height:1.28;`
-        + `justify-content:${currentConfig.pos_h === 1 ? 'center'
-          : currentConfig.pos_h === 2 ? 'flex-end' : 'flex-start'}`;
-      keys.forEach((key, i) => {
-        const def = METRIC_DEFS[key];
-        const mCfg = currentConfig.metrics[key];
-        const isTemp = (key === 'cpu' || key === 'gpu' || key === 'ssd');
-        const num = parseFloat(def.demoVal);
-        let valColor = mCfg.value_color || '#FFD93D';
-        if ((isTemp || key === 'load') && mCfg.value_auto !== false) {
-          const t1 = isTemp ? 60 : 40, t2 = 70, t3 = isTemp ? 80 : 90;
-          valColor = num < t1 ? '#7CFC3C' : num < t2 ? '#FFDD40'
-                   : num < t3 ? '#FF9E26' : '#FF453A';
-        }
-        line.insertAdjacentHTML('beforeend',
-          (i ? '<span style="color:#8c99ad;padding:0 0.45em">|</span>' : '')
-          + `<span style="color:${mCfg.color}">${def.name}</span>`
-          + `<span style="color:${valColor};margin-left:0.4em">${def.demoVal}</span>`);
-      });
-      bar.appendChild(line);
-    });
-    return;
-  }
-  bar.style.whiteSpace = 'nowrap';
-  shown.forEach((key) => {
-    const def = METRIC_DEFS[key];
-    const mCfg = currentConfig.metrics[key];
-    /* Nhiet va tai doi mau theo cap do nhu tren may; con lai mau vang. */
-    const isTemp = (key === 'cpu' || key === 'gpu' || key === 'ssd');
-    const num = parseFloat(def.demoVal);
-    let valColor = mCfg.value_color || '#FFD93D';
-    if ((isTemp || key === 'load') && mCfg.value_auto !== false) {
-      const t1 = isTemp ? 60 : 40, t2 = 70, t3 = isTemp ? 80 : 90;
-      valColor = num < t1 ? '#7CFC3C' : num < t2 ? '#FFDD40'
-               : num < t3 ? '#FF9E26' : '#FF453A';
+  items.forEach((it,i) => {
+    const key = it.k, cfg = c.metrics[key], def = METRIC_DEFS[key];
+    const left = x + it.x + (strip ? (w-widths[it.row])*align : 0);
+    const top = y + it.row*rowH + (rowH-fs*1.28)/2;
+    if (edge && i && items[i-1].row === it.row)
+      place('i',left-.4*fs,top+.28*fs,'#FFFFFF','',1,.72*fs).style.opacity = .43;
+    place('span',left,top,cfg.color,def.name);
+    let color = cfg.value_color;
+    if (LEVELED[key] && cfg.value_auto) {
+      const n = parseFloat(def.demoVal), load = key === 'load';
+      color = n < (load ? 40 : 60) ? '#7CEECD' : n < 70 ? '#FFD17E' : n < (load ? 90 : 80) ? '#FF9744' : '#FF5656';
     }
-    const row = document.createElement('div');
-    row.style.cssText = `display:flex;align-items:baseline;line-height:1.28;`
-      + `gap:0.9em;`
-      + `height:${rowH}px;white-space:nowrap`;
-    row.innerHTML =
-      `<span style="color:${mCfg.color};width:${labelCh + 2}ch;flex:0 0 auto">${def.name}</span>`
-      + `<span style="color:${valColor}">${def.demoVal}</span>`;
-    bar.appendChild(row);
+    if (key !== 'fps' || c.hud_font !== 3) {
+      place('span',left+it.dx,top,color,def.demoVal);
+      return;
+    }
+    const seg = [[1,0,4,1],[5,1,1,4],[5,6,1,4],[1,10,4,1],[0,6,1,4],[0,1,1,4],[1,5,4,1]];
+    const unit = fs*0.085;
+    Array.from(def.demoVal).forEach((d,i) => seg.forEach(([dx,dy,dw,dh],j) => {
+      if ([63,6,91,79,102,109,125,7,127,111][d] & (1<<j))
+        place('i',left+it.dx+(8*i+dx)*unit,top+(1.28*fs-11*unit)/2+dy*unit,color,'',dw*unit,dh*unit);
+    }));
   });
 }
 
+function paintRange(input) {
+  if (!input || input.type !== 'range') return;
+  const min = Number(input.getAttribute('min'));
+  const span = Number(input.getAttribute('max')) - min;
+  if (!(span > 0)) return;
+  const level = Math.min(100, Math.max(0, (input.value - min) * 100 / span)).toFixed(2) + '%';
+  if (input.style.getPropertyValue('--level') !== level) input.style.setProperty('--level', level);
+}
+document.addEventListener('input', event => paintRange(event.target));
+document.querySelectorAll('input[type="range"]').forEach(paintRange);
+
 function syncInputsFromConfig() {
+  document.getElementById('inputHud').checked = currentConfig.enabled;
+  document.querySelectorAll('#fontSegment .segment-btn').forEach(btn => {
+    btn.classList.toggle('active', +btn.dataset.val === currentConfig.hud_font);
+  });
   document.querySelectorAll('#layoutSegment .segment-btn').forEach(btn => {
     btn.classList.toggle('active', parseInt(btn.dataset.val, 10) === (currentConfig.layout | 0));
   });
@@ -2511,31 +2670,27 @@ function syncInputsFromConfig() {
   if (fanSwitch) fanSwitch.checked = !!currentConfig.fan_auto;
   if (typeof fanPaint === 'function') { fanPaint(); fanPollTelemetry(); }
   if (typeof cheatPaint === 'function') { cheatPaint(); cheatRefresh(); padRefresh(); }
+  document.querySelectorAll('input[type="range"]').forEach(paintRange);
 
   renderMetricsList();
   updatePreview();
 }
 
 function bindControls() {
-  document.querySelectorAll('#layoutSegment .segment-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      currentConfig.layout = parseInt(btn.dataset.val, 10);
-      syncInputsFromConfig();
-    });
+  document.getElementById('inputHud').addEventListener('change', e => {
+    currentConfig.enabled = e.target.checked;
+    updatePreview();
   });
-  document.querySelectorAll('#posVSegment .segment-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      currentConfig.pos_v = parseInt(btn.dataset.val, 10);
-      syncInputsFromConfig();
+  for (const [id,key] of [['fontSegment','hud_font'],['layoutSegment','layout'],['posVSegment','pos_v'],['posHSegment','pos_h']]) {
+    const group = document.getElementById(id);
+    group.addEventListener('click', e => {
+      const btn = e.target.closest('.segment-btn');
+      if (!btn) return;
+      currentConfig[key] = +btn.dataset.val;
+      group.querySelectorAll('.segment-btn').forEach(b => b.classList.toggle('active',b === btn));
+      updatePreview();
     });
-  });
-
-  document.querySelectorAll('#posHSegment .segment-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      currentConfig.pos_h = parseInt(btn.dataset.val, 10);
-      syncInputsFromConfig();
-    });
-  });
+  }
 
   document.getElementById('inputOffsetX').addEventListener('input', (e) => {
     currentConfig.offset_x = parseFloat(e.target.value);
@@ -2581,7 +2736,7 @@ function bindControls() {
     if (!val.startsWith('#')) val = '#' + val;
     if (/^#[0-9A-Fa-f]{6}$/.test(val)) {
       currentConfig.bg_color = val.toUpperCase();
-      document.getElementById('inputBgColor').value = val;
+      document.getElementById('inputBgColor').style.background = val;
       updatePreview();
     }
   });
@@ -2590,7 +2745,6 @@ function bindControls() {
     currentConfig.bg_visible = e.target.checked;
     updatePreview();
   });
-
 
   window.addEventListener('resize', updatePreview);
   document.getElementById('btnSave').addEventListener('click', saveConfigToServer);
@@ -2612,15 +2766,15 @@ function showToast(msg, ok) {
 
 async function loadConfigFromServer() {
   try {
-    const res = await fetch('/api/config');
-    if (res.ok) {
-      const data = await res.json();
-      currentConfig = data;
-      LANG = data.lang === 'en' ? 'en' : 'vi';
-      LANG_SETTING_LOADED = data.language || 'auto';
-    }
+    const res = await fetch('/api/config', {cache:'no-store'});
+    if (!res.ok) throw Error();
+    const data = await res.json();
+    currentConfig = data;
+    LANG = data.lang === 'en' ? 'en' : 'vi';
+    LANG_SETTING_LOADED = data.language || 'auto';
   } catch (err) {
-    console.log('Running in preview mode');
+    currentConfig.revision = 0;
+    showToast(t('Không tải được cấu hình. Tải lại trang.'),false);
   }
   syncInputsFromConfig();
   applyI18n();
@@ -2630,6 +2784,7 @@ async function loadConfigFromServer() {
 async function saveConfigToServer() {
   const btn = document.getElementById('btnSave');
   if (btn && btn.disabled) return;
+  if (!currentConfig.revision) return showToast(t('Không tải được cấu hình. Tải lại trang.'),false);
   if (btn) {
     btn.disabled = true;
     btn.textContent = t('Đang lưu...');
@@ -2641,6 +2796,10 @@ async function saveConfigToServer() {
       body: JSON.stringify(currentConfig)
     });
     if (res.ok) {
+      const result = await res.json();
+      currentConfig.revision = result.revision;
+      setTimeout(fanPollTelemetry, 1100);
+      if (!result.saved) return showToast(t('Đã áp dụng, chưa xác nhận lưu vào máy.'),false);
       /* Doi ngon ngu thi tai lai trang: payload da doi g_psvh_lang, trang
          lay lai truong "lang" moi tu /api/config. */
       if ((currentConfig.language || 'auto') !== LANG_SETTING_LOADED) {
@@ -2650,10 +2809,10 @@ async function saveConfigToServer() {
         showToast(t('Đã lưu và áp dụng lên PS5'));
       }
     } else {
-      showToast(t('Lưu thất bại:') + ' ' + res.status);
+      showToast(res.status === 409 ? t('Cấu hình đã đổi hoặc đang bận. Tải lại trang.') : t('Lưu thất bại:') + ' ' + res.status,false);
     }
   } catch (err) {
-    showToast(t('Lỗi mạng khi lưu'));
+    showToast(t('Lỗi mạng khi lưu'), false);
   } finally {
     if (btn) {
       setTimeout(() => {
@@ -2667,38 +2826,12 @@ async function saveConfigToServer() {
 async function resetConfig() {
   if (!confirm(t('Đưa toàn bộ thiết lập về mặc định?'))) return;
   try {
-    const res = await fetch('/api/reset', { method: 'POST' });
-    if (res.ok) {
-      await loadConfigFromServer();
-      showToast(t('Đã đưa về mặc định'));
-      return;
-    }
-  } catch (err) {}
-  currentConfig = {
-    enabled: true,
-    pos_v: 0,
-    pos_h: 0,
-    offset_x: 24,
-    offset_y: 0,
-    font_size: 18,
-    bar_height: 34,
-    layout: 0,
-  fan_auto: false,
-  fan_target: 70,
-  bg_visible: false,
-    bg_color: '#000000',
-    bg_opacity: 0.70,
-    order: ['fps', 'cpu', 'gpu', 'ram', 'fan'],
-    metrics: {
-      fps: { enabled: true, color: '#FFEB3B', value_color: '#FFD93D', value_auto: true },
-      cpu: { enabled: true, color: '#66FF66', value_color: '#FFD93D', value_auto: true },
-      gpu: { enabled: true, color: '#B366FF', value_color: '#FFD93D', value_auto: true },
-      ram: { enabled: true, color: '#FFB34D', value_color: '#FFD93D', value_auto: true },
-      fan: { enabled: true, color: '#33E0FF', value_color: '#FFD93D', value_auto: true }
-    }
-  };
-  syncInputsFromConfig();
-  showToast(t('Đã về mặc định'));
+    const res = await fetch('/api/reset', { method:'POST' });
+    if (!res.ok) return showToast(t('Cấu hình đã đổi hoặc đang bận. Tải lại trang.'),false);
+    const result = await res.json();
+    await loadConfigFromServer();
+    showToast(t(result.saved ? 'Đã đưa về mặc định' : 'Đã áp dụng, chưa xác nhận lưu vào máy.'),result.saved);
+  } catch (err) { showToast(t('Lỗi mạng khi lưu'),false); }
 }
 
 async function unloadOverlay() {
@@ -2734,17 +2867,26 @@ window.addEventListener('DOMContentLoaded', () => {
 (function initTabs() {
   const bar = document.getElementById('tabBar');
   if (!bar) return;
+  for (const b of bar.querySelectorAll('button'))
+    b.setAttribute('aria-pressed', String(b.classList.contains('on')));
   bar.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-tab]');
     if (!btn) return;
     const want = btn.dataset.tab;
-    for (const b of bar.querySelectorAll('button')) b.classList.toggle('on', b === btn);
+    for (const b of bar.querySelectorAll('button')) {
+      b.classList.toggle('on', b === btn);
+      b.setAttribute('aria-pressed', String(b === btn));
+    }
     for (const pane of document.querySelectorAll('.tabpane'))
       pane.classList.toggle('on', pane.dataset.tab === want);
     window.scrollTo(0, 0);
+    if (want === 'overview') updatePreview();
+    if (want === 'overview' || want === 'cooling') setTimeout(fanPollTelemetry, 0);
     /* PSVIETHOA: giu ten tab tren dia chi (#tm ...) de tai lai trang van o
        dung tab, va bao cho tab nao can bat/tat viec nen (luong hinh song). */
     try { history.replaceState(null, '', '#' + want); } catch (err) { /* bo qua */ }
+    /* These two pages save every change by themselves. */
+    document.querySelector('.action-bar').hidden = want === 'translate' || want === 'tm';
     if (typeof window.psvhTabChanged === 'function') window.psvhTabChanged(want);
   });
   /* Tile "Thuyet Minh" mo thang http://127.0.0.1:8386/#tm. */
@@ -3146,7 +3288,7 @@ async function hcBulkRun() {
     hc.shown = 30;
     hcRender();
   };
-  input.addEventListener('focus', () => { hcEnsureCatalog(); hcRefreshFiles(); hcRefreshRunning(); });
+  input.addEventListener('focus', () => { hcRefreshFiles(); hcRefreshRunning(); });
   input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(go, 250); });
   input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); go(); } });
   document.getElementById('hcPlat').addEventListener('click', (ev) => {
@@ -3286,6 +3428,7 @@ async function dnsPoll() {
 })();
 
 /* ---------- PSVIETHOA: dong ho muc tieu quat ---------- */
+let fanLast = null, fanPending = false;
 const FAN_MIN = 50, FAN_MAX = 91;
 const FAN_ARC_LEN = 314;   // do dai cung ban nguyet trong SVG
 
@@ -3298,7 +3441,6 @@ function fanPaint() {
   const state = document.getElementById('fanState');
   if (arc) {
     arc.setAttribute('stroke-dashoffset', String(FAN_ARC_LEN * (1 - ratio)));
-    /* Muc tieu thap = quat manh = do; cao = em = xanh. */
     /* Mau doc theo NHIET DO may, khong phai theo tieng quat: muc tieu
        thap = may giu mat = xanh lanh; muc tieu cao = may nong = do. */
     arc.setAttribute('stroke',
@@ -3306,8 +3448,11 @@ function fanPaint() {
   }
   if (big) big.textContent = target + '\u00B0';
   if (slider && Number(slider.value) !== target) slider.value = target;
+  paintRange(slider);
   if (state) {
-    state.textContent = currentConfig.fan_auto
+    const pending = fanLast && (fanLast.fan_auto !== !!currentConfig.fan_auto ||
+                                 fanLast.fan_threshold !== target);
+    state.textContent = pending ? t('Chưa lưu') : currentConfig.fan_auto
       ? t(ratio < 0.34 ? 'ưu tiên mát, quạt sẽ kêu hơn'
         : ratio < 0.67 ? 'cân bằng giữa mát và ồn'
         : 'ưu tiên yên tĩnh, máy sẽ nóng hơn')
@@ -3326,21 +3471,39 @@ function fanPaint() {
   });
 })();
 
-/* Nhiet do song, 2 giay mot lan, chi khi dang o tab Lam mat. */
+// One request serves both pages. Keep live hardware state separate from the draft.
 async function fanPollTelemetry() {
-  const pane = document.querySelector('.tabpane[data-tab="cooling"]');
-  if (!pane || !pane.classList.contains('on')) return;
+  const pane = document.querySelector('.tabpane.on');
+  if (!pane || !['overview','cooling'].includes(pane.dataset.tab) || document.hidden || fanPending) return;
+  fanPending = true;
+  const actual = document.getElementById('fanActual');
+  const live = document.getElementById('hudLive');
+  const put = (id,text) => { document.getElementById(id).textContent = text; };
   try {
-    const d = await (await fetch('/api/telemetry', { cache: 'no-store' })).json();
-    const soc = document.getElementById('fanSocNow');
-    const cpu = document.getElementById('fanCpuNow');
-    if (soc) soc.textContent = d.soc_c + '\u00B0C';
-    if (cpu) cpu.textContent = d.cpu_c + '\u00B0C';
-    const servo = document.getElementById('fanServo');
-    if (servo) servo.textContent = d.fan_target > 0 ? d.fan_target + '\u00B0C' : '--';
-    const pctNow = document.getElementById('fanPctNow');
-    if (pctNow) pctNow.textContent = d.fan_pct >= 0 ? d.fan_pct + '%' : '--';
-  } catch (e) { /* may ban thi bo qua, lan sau thu lai */ }
+    const res = await fetch('/api/telemetry', {cache:'no-store'});
+    if (!res.ok) throw Error();
+    const d = await res.json();
+    fanLast = d;
+    const temp = n => n > 0 ? n+'°C' : '--';
+    put('fanSocNow',temp(d.soc_c));
+    put('fanCpuNow',temp(d.cpu_c));
+    put('fanServo',temp(d.fan_target));
+    put('fanPctNow',d.fan_pct >= 0 ? d.fan_pct+'%' : '--');
+    const states = ['Hệ thống','Chờ ngưỡng CPU','Đang làm mát','Giới hạn hệ thống',
+                    'Mất tín hiệu cảm biến','Chưa xác nhận được mức quạt','Đang thử trả quạt về hệ thống'];
+    actual.textContent = t(states[d.fan_status] || 'Chưa có dữ liệu') +
+      (d.fan_auto ? ' · CPU '+temp(d.fan_threshold) : '');
+    actual.style.color = d.fan_status >= 4 ? '#ff836f' : '';
+    const source = d.fps_source === 3 ? 'Dữ liệu màn hình' : d.fps_source ? 'Tệp FPS' : 'Chưa có dữ liệu';
+    live.textContent = 'FPS '+(d.fps || '--')+' · '+t(source);
+  } catch (err) {
+    fanLast = null;
+    for (const id of ['fanSocNow','fanCpuNow','fanServo','fanPctNow']) put(id,'--');
+    actual.textContent = live.textContent = t('Không kết nối');
+  } finally {
+    fanPending = false;
+    fanPaint();
+  }
 }
 setInterval(fanPollTelemetry, 2000);
 
@@ -3364,13 +3527,42 @@ function comboList() {
     .toUpperCase().split('+').map(s => s.trim()).filter(Boolean);
 }
 
-function renderComboPicker() {
-  const box = document.getElementById('comboPicker');
+/* "OFF" (mac dinh) = khong dung phim tat chinh vung. */
+function editComboList() {
+  return String(currentConfig.edit_combo || 'OFF')
+    .toUpperCase().split('+').map(s => s.trim()).filter(b => COMBO_BUTTONS.includes(b));
+}
+
+function comboButtons(id, on) {
+  const box = document.getElementById(id);
   if (!box) return;
-  const on = comboList();
   box.innerHTML = COMBO_BUTTONS.map(b =>
     '<button type="button" class="segment-btn' + (on.includes(b) ? ' active' : '') +
     '" data-btn="' + b + '">' + b + '</button>').join('');
+}
+
+function holdText(ms) {
+  return ms === 0 ? t('mở ngay khi đủ nút')
+    : LANG === 'en' ? (ms / 1000).toFixed(1) + ' s'
+    : (ms / 1000).toFixed(1).replace('.', ',') + ' giây';
+}
+
+function editComboNote(edit, menu) {
+  if (edit.length && edit.length === menu.length && edit.every(b => menu.includes(b)))
+    return t('Trùng với tổ hợp mở menu nên sẽ không chạy. Hãy chọn tổ hợp khác.');
+  if (edit.length === 1)
+    return t('Tổ hợp một nút rất dễ bấm nhầm khi chơi. Nên chọn từ hai nút trở lên.');
+  return t('Chọn tổ hợp mà game của bạn không dùng, vì game vẫn nhận phím. Bấm thêm nút khác khi đang giữ thì không mở. Muốn không đụng gameplay, chỉnh vùng ngay trên trang này ở tab Thuyết minh.');
+}
+
+function renderComboPicker() {
+  const edit = editComboList();
+  comboButtons('comboPicker', comboList());
+  comboButtons('editComboPicker', edit);
+  const val = document.getElementById('editComboVal');
+  if (val) val.textContent = edit.length ? edit.join(' + ') : t('Đang tắt');
+  const note = document.getElementById('editComboNote');
+  if (note) note.textContent = editComboNote(edit, comboList());
 }
 
 function cheatPaint() {
@@ -3381,11 +3573,13 @@ function cheatPaint() {
   const hs = document.getElementById('inputCheatHold');
   if (hs && Number(hs.value) !== hold) hs.value = hold;
   const hv = document.getElementById('cheatHoldVal');
-  if (hv) {
-    hv.textContent = hold === 0 ? t('mở ngay khi đủ nút')
-      : LANG === 'en' ? (hold / 1000).toFixed(1) + ' s'
-      : (hold / 1000).toFixed(1).replace('.', ',') + ' giây';
-  }
+  if (hv) hv.textContent = holdText(hold);
+
+  const editHold = (currentConfig.edit_hold_ms == null) ? 1000 : currentConfig.edit_hold_ms;
+  const es = document.getElementById('inputEditHold');
+  if (es && Number(es.value) !== editHold) es.value = editHold;
+  const ev = document.getElementById('editHoldVal');
+  if (ev) ev.textContent = holdText(editHold);
   renderComboPicker();
 }
 
@@ -3507,6 +3701,23 @@ async function cheatRefresh() {
       renderComboPicker();
     });
   }
+
+  const editPicker = document.getElementById('editComboPicker');
+  if (editPicker) {
+    editPicker.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-btn]');
+      if (!btn) return;
+      const name = btn.dataset.btn, on = editComboList();
+      currentConfig.edit_combo = COMBO_BUTTONS
+        .filter(b => b === name ? !on.includes(b) : on.includes(b)).join('+') || 'OFF';
+      renderComboPicker();
+    });
+  }
+  const editHold = document.getElementById('inputEditHold');
+  if (editHold) editHold.addEventListener('input', (e) => {
+    currentConfig.edit_hold_ms = parseInt(e.target.value, 10);
+    cheatPaint();
+  });
 
   const sw = document.getElementById('inputCheatMenu');
   if (sw) sw.addEventListener('change', (e) => {
@@ -3632,6 +3843,20 @@ async function tmPost(path, obj) {
     body: JSON.stringify(obj || {}),
   });
   return r.json();
+}
+
+async function tmEnsureService() {
+  try {
+    let s = await (await fetch('/api/tm/service', { cache: 'no-store' })).json();
+    if (s && s.running) return true;
+    await tmPost('/api/tm/service', { enabled: true });
+    for (let i = 0; i < 20; i++) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      s = await (await fetch('/api/tm/service', { cache: 'no-store' })).json();
+      if (s && s.running) return true;
+    }
+  } catch (e) {}
+  return false;
 }
 
 /* ---- khung xem truoc song (MJPEG) ---- */
@@ -4038,6 +4263,7 @@ async function tmTry(i) {
 
 /* ---- cai dat ---- */
 function tmPaintCfgVals() {
+  ['tmSpeed','tmVolume','tmConf'].forEach(id => paintRange(tmEl(id)));
   const spd = Number(tmEl('tmSpeed').value);
   tmEl('tmSpeedVal').textContent = Math.round(spd * 100) + '% (' + spd.toFixed(2) + '×)';
   tmEl('tmVolumeVal').textContent = Math.round(+tmEl('tmVolume').value) + '%';
@@ -4106,46 +4332,197 @@ function tmRenderVoices() {
   }).join('');
 }
 
-function tmCfgFromUi(extra) {
-  const modeBtn = document.querySelector('#tmTrModeSeg .segment-btn.active');
-  const pvBtn = document.querySelector('#tmProviderPills .tm-pill.on');
-  const colBtn = document.querySelector('#tmSubColors .tm-cswatch.on');
-  const out = {
-    enabled: tmEl('tmEnabled').checked,
-    debug_frames: tmEl('tmDebug').checked,
-    skip_speaker: tmEl('tmSkipSpeaker') ? tmEl('tmSkipSpeaker').checked : true,
-    tts_enabled: tmEl('tmTtsEnabled') ? tmEl('tmTtsEnabled').checked : true,
-    sub_enabled: tmEl('tmSubEnabled') ? tmEl('tmSubEnabled').checked : true,
-    sub_cover: tmEl('tmSubCover') ? tmEl('tmSubCover').checked : false,
-    sub_show_src: tmEl('tmSubShowSrc') ? tmEl('tmSubShowSrc').checked : false,
-    sub_size: tmEl('tmSubSize') ? +tmEl('tmSubSize').value : 32,
-    sub_bg: tmEl('tmSubBg') ? +tmEl('tmSubBg').value : 78,
-    sub_y: tmEl('tmSubY') ? +tmEl('tmSubY').value : 928,
-    sub_color: colBtn ? colBtn.dataset.col : '#FFFFFF',
-    tr_mode: modeBtn ? +modeBtn.dataset.mode : 2,
-    tr_provider: pvBtn ? pvBtn.dataset.pv : 'auto',
-    gemini_model: tmEl('tmGeminiModel') ? tmEl('tmGeminiModel').value.trim() : 'gemini-3.5-flash-lite',
-    groq_model: tmEl('tmGroqModel') ? tmEl('tmGroqModel').value.trim() : 'llama-3.3-70b-versatile',
-    custom_endpoint: tmEl('tmCustomEndpoint') ? tmEl('tmCustomEndpoint').value.trim() : '',
-    custom_model: tmEl('tmCustomModel') ? tmEl('tmCustomModel').value.trim() : '',
-    extra_prompt: tmEl('tmExtraPrompt') ? tmEl('tmExtraPrompt').value.trim() : '',
-    voice: tmEl('tmVoice').value || '',
-    speed: +tmEl('tmSpeed').value,
-    volume: Math.round(+tmEl('tmVolume').value),
-    min_conf: +tmEl('tmConf').value,
-    stable_ms: tmClamp(parseInt(tmEl('tmStable').value, 10) || 0, 0, 3000),
-  };
-  const gk = tmEl('tmGeminiKey') ? tmEl('tmGeminiKey').value.trim() : '';
-  const qk = tmEl('tmGroqKey') ? tmEl('tmGroqKey').value.trim() : '';
-  const ck = tmEl('tmCustomKey') ? tmEl('tmCustomKey').value.trim() : '';
-  if (gk) out.gemini_key = gk;
-  if (qk) out.groq_key = qk;
-  if (ck) out.custom_key = ck;
-  if (extra) Object.assign(out, extra);
-  return out;
+/* Which setting each control changes, and how to read it. */
+const TM_FIELDS = {
+  tmDebug: ['debug_frames', e => e.checked],
+  tmSkipSpeaker: ['skip_speaker', e => e.checked],
+  tmSubCover: ['sub_cover', e => e.checked],
+  tmSubShowSrc: ['sub_show_src', e => e.checked],
+  tmAi: ['ai_on', e => e.checked],
+  tmVoice: ['voice', e => e.value],
+  tmSpeed: ['speed', e => +e.value],
+  tmVolume: ['volume', e => Math.round(+e.value)],
+  tmConf: ['min_conf', e => +e.value],
+  tmStable: ['stable_ms', e => tmClamp(parseInt(e.value, 10) || 0, 0, 350)],
+  tmSubSize: ['sub_size', e => +e.value],
+  tmSubBg: ['sub_bg', e => +e.value],
+  tmSubY: ['sub_y', e => +e.value],
+  tmExtraPrompt: ['extra_prompt', e => e.value.trim()],
+};
+
+/* Sends only the fields that changed. Sending the whole page would undo what
+ * was just changed with the controller or on another phone. */
+function tmSet(fields) {
+  tmPaintCfgVals();
+  tmPaintSubVals();
+  if (!tm.alive) {
+    showToast(t('Chưa lưu: hãy chọn một chế độ để bật trước'), false);
+    return;
+  }
+  tm.pending = Object.assign(tm.pending || {}, fields);
+  tm.cfgHold = Date.now() + 2500;
+  clearTimeout(tm.cfgTimer);
+  tm.cfgTimer = setTimeout(tmFlush, 300);
+}
+
+async function tmFlush() {
+  const send = tm.pending || {};
+  tm.pending = {};
+  try {
+    const d = await tmPost('/api/tm/config', send);
+    if (!d.ok) throw new Error(d.msg || '');
+    if (d.saved === false) showToast(t('Đã đổi nhưng PS5 không lưu được. Kiểm tra dung lượng trống.'), false);
+  } catch (e) {
+    showToast(t('Không lưu được cài đặt'), false);
+    tm.cfgHold = 0;   /* show what the PS5 really has */
+  }
+  tmPoll(true);
+}
+
+function tmChanged(e) {
+  const f = TM_FIELDS[e.target.id];
+  if (f) tmSet({ [f[0]]: f[1](e.target) });
+}
+
+/* ---- one choice for everything, the same five as in the TV menu ---- */
+const TM_MODES = [
+  ['both', 'Dịch và đọc', 'Hiện phụ đề tiếng Việt và đọc thành tiếng.'],
+  ['subs', 'Chỉ phụ đề', 'Hiện phụ đề tiếng Việt, không đọc.'],
+  ['voice', 'Chỉ giọng đọc', 'Đọc bản dịch thành tiếng, không hiện phụ đề.'],
+  ['vi', 'Game có sẵn tiếng Việt', 'Game đã có phụ đề tiếng Việt: chỉ đọc thành tiếng.'],
+  ['off', 'Tắt', 'Dịch và đọc đang tắt, bộ nhớ trả hết cho game.'],
+];
+
+function tmMode() {
+  if (Date.now() < (tm.modeHold || 0)) return tm.mode;
+  if (tm.svc && tm.svc.mode === false) return 'off';
+  return (tm.state && tm.state.play_mode) || '';
+}
+
+/* One line about what is going on, in the words of the TV menu. */
+function tmStageText() {
+  const svc = tm.svc, s = tm.state, mode = tmMode();
+  if (tm.switching) return t(tm.switching);
+  if (svc && svc.reachable === false && !tm.alive)
+    return t('Chưa liên lạc được với PSVietHoa. Nạp lại tệp ELF trên PS5.');
+  if (mode === 'off') return t('Đang tắt. Chọn một chế độ để bật.');
+  if (!tm.alive || !s) return t('Đang khởi động, chờ vài giây…');
+  const tr = s.translate || {};
+  const fixed = {
+    install: 'Đang cài dữ liệu dịch mới, không cần mạng…',
+    start: 'Đang khởi động, chờ vài giây…',
+    no_ocr: 'Thiếu tệp đọc chữ. Chép lại thư mục models/ocr.',
+    pack: 'Đang nạp câu dịch sẵn của game…',
+    no_ai: 'Tệp AI thiếu hoặc hỏng. Chép lại thư mục models/mt.',
+    home: 'Vào game để bắt đầu.',
+    wait: 'Đang chờ game vào cảnh…',
+    ai: 'Đang nạp AI dịch…',
+    voice: 'Đang nạp giọng đọc…',
+  }[s.stage];
+  if (fixed) return t(fixed);
+  if (tr.save_failed) return t('Không lưu được câu mới. Kiểm tra dung lượng PS5.');
+  if (mode === 'vi') return t('Sẵn sàng đọc.');
+  const saved = tmFmtNum(tr.cache_lines), lines = +tr.viethoa_lines || 0;
+  if (tr.saved_age_ms >= 0 && tr.saved_age_ms < 4000)
+    return t('Vừa lưu câu mới. Đã lưu {n} câu.').replace('{n}', saved);
+  if (lines) return t('Sẵn sàng: {a} câu có sẵn, {n} câu đã lưu.').replace('{a}', tmFmtNum(lines)).replace('{n}', saved);
+  if (tr.ai_on) return t('Sẵn sàng: AI dịch trên PS5, {n} câu đã lưu.').replace('{n}', saved);
+  return t('Game này chưa có câu dịch sẵn. Hãy bật AI dịch.');
+}
+
+function tmPaintMode() {
+  const mode = tmMode(), text = tmStageText();
+  document.querySelectorAll('.tm-stage-text').forEach(e => { if (e.textContent !== text) e.textContent = text; });
+  document.querySelectorAll('.tm-modes').forEach(box => {
+    if (box.dataset.lang !== LANG) {
+      box.dataset.lang = LANG;
+      box.innerHTML = TM_MODES.map(m =>
+        `<button type="button" class="tm-preset-card" data-pm="${m[0]}"><strong>${tmEsc(t(m[1]))}</strong>` +
+        `<span>${tmEsc(t(m[2]))}</span></button>`).join('');
+    }
+    box.querySelectorAll('[data-pm]').forEach(b => {
+      const on = b.dataset.pm === mode;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      b.disabled = !!tm.switching;
+    });
+  });
+  const sw = tmEl('tmSvcOverview');
+  if (sw && !tm.switching) sw.checked = mode !== 'off';
+}
+
+async function tmPollService() {
+  try { tm.svc = await (await fetch('/api/tm/service', { cache: 'no-store' })).json(); }
+  catch (e) { tm.svc = { reachable: false }; }
+  tmPaintMode();
+}
+
+/* `mode` '' switches on with the mode used last. */
+async function tmSetMode(mode) {
+  if (tm.switching) return;
+  tm.switching = mode === 'off' ? 'Đang tắt…' : 'Đang bật, chờ vài giây…';
+  if (mode) { tm.mode = mode; tm.modeHold = Date.now() + 15000; }
+  tmPaintMode();
+  let ok = false, saved = true;
+  try {
+    if (mode === 'off') {
+      const d = await tmPost('/api/tm/service', { enabled: false });
+      ok = d.reachable !== false && d.ok !== false;
+      if (ok) tm.alive = false;
+    } else if (await tmEnsureService()) {
+      ok = !mode;
+      /* The engine needs a moment before it answers. */
+      for (let i = 0; i < 16 && !ok; i++) {
+        try {
+          const d = await tmPost('/api/tm/config', { play_mode: mode });
+          ok = !!d.ok; saved = d.saved !== false;
+        } catch (e) {}
+        if (!ok) await new Promise(r => setTimeout(r, 500));
+      }
+    }
+  } catch (e) {}
+  tm.switching = '';
+  tm.modeHold = 0;
+  await tmPollService();
+  await tmPoll(true);
+  tmLoadSaved();
+  const name = (TM_MODES.find(m => m[0] === (mode || tmMode())) || [])[1];
+  if (!ok) showToast(t('Chưa đổi được chế độ. Thử lại sau vài giây.'), false);
+  else if (!saved) showToast(t('Đã đổi nhưng PS5 không lưu được. Kiểm tra dung lượng trống.'), false);
+  else showToast(name ? t('Chế độ') + ': ' + t(name) : t('Đã bật'));
+}
+
+/* ---- machine translations kept on the console ---- */
+async function tmLoadSaved() {
+  const el = tmEl('tmSavedText');
+  if (!el) return;
+  let d = null;
+  try { d = await (await fetch('/api/tm/saved', { cache: 'no-store' })).json(); } catch (e) {}
+  const ok = !!(d && d.ok);
+  tmEl('tmSavedClear').disabled = !ok || !d.active_lines;
+  tmEl('tmSavedClearAll').disabled = !ok || !d.lines;
+  el.textContent = !ok ? t('Bật một chế độ để xem số câu đã lưu.')
+    : !d.lines ? t('Chưa có câu nào.')
+    : t('Game này: {n} câu. Tất cả: {a} câu của {g} game.').replace('{n}', tmFmtNum(d.active_lines))
+        .replace('{a}', tmFmtNum(d.lines)).replace('{g}', d.games.length);
+}
+
+async function tmClearSaved(all) {
+  if (!confirm(t(all ? 'Xóa câu đã lưu của mọi game? AI sẽ dịch lại khi gặp.'
+                     : 'Xóa câu đã lưu của game này? AI sẽ dịch lại khi gặp.'))) return;
+  try {
+    const d = await tmPost('/api/tm/saved/clear', { all: !!all });
+    if (!d.ok) throw new Error('');
+    showToast(t('Đã xóa {n} câu').replace('{n}', tmFmtNum(d.removed)));
+  } catch (e) {
+    showToast(t('Không xóa được câu đã lưu'), false);
+  }
+  tmLoadSaved();
+  tmPoll(true);
 }
 
 function tmPaintSubVals() {
+  ['tmSubSize','tmSubBg','tmSubY'].forEach(id => paintRange(tmEl(id)));
   if (tmEl('tmSubSize') && tmEl('tmSubSizeVal')) tmEl('tmSubSizeVal').textContent = tmEl('tmSubSize').value + ' px';
   if (tmEl('tmSubBg') && tmEl('tmSubBgVal')) tmEl('tmSubBgVal').textContent = tmEl('tmSubBg').value + '%';
   if (tmEl('tmSubY') && tmEl('tmSubYVal')) tmEl('tmSubYVal').textContent = tmEl('tmSubY').value + ' px';
@@ -4153,31 +4530,8 @@ function tmPaintSubVals() {
   if (colBtn && tmEl('tmSubColorVal')) tmEl('tmSubColorVal').textContent = colBtn.dataset.col;
 }
 
-async function tmSaveCfg(extra, toastMsg) {
-  try {
-    const d = await tmPost('/api/tm/config', tmCfgFromUi(extra));
-    if (!d.ok) throw new Error(d.msg || '');
-    if (tmEl('tmGeminiKey')) tmEl('tmGeminiKey').value = '';
-    if (tmEl('tmGroqKey')) tmEl('tmGroqKey').value = '';
-    if (tmEl('tmCustomKey')) tmEl('tmCustomKey').value = '';
-    if (toastMsg) showToast(toastMsg);
-    tmPoll(true);
-  } catch (e) {
-    showToast(t('Không lưu được cài đặt'), false);
-  }
-}
-
-function tmCfgChanged() {
-  tmPaintCfgVals();
-  tmPaintSubVals();
-  if (!tm.loaded) { showToast(t('Chưa kết nối được dịch vụ thuyết minh'), false); return; }
-  tm.cfgHold = Date.now() + 2500;
-  clearTimeout(tm.cfgTimer);
-  tm.cfgTimer = setTimeout(() => tmSaveCfg(), 300);
-}
-
 function tmFmtNum(n) {
-  return Number(n || 0).toLocaleString('vi-VN');
+  return Number(n || 0).toLocaleString(LANG === 'en' ? 'en-US' : 'vi-VN');
 }
 
 function tmRenderProfiles() {
@@ -4222,8 +4576,8 @@ function tmRenderProfiles() {
     const isAct = g.id === activeId;
     const vhBadge = g.vh_badge ? '<span class="tm-badge-vh">· Việt hóa</span>' : '';
     const lineBadge = g.viethoa > 0 ? `<span class="tm-badge-cnt">${tmFmtNum(g.viethoa)} câu sẵn</span>` : '';
-    const termInfo = g.terms > 0 ? `${g.terms} thuật ngữ` : '';
-    const meta = [g.genre, termInfo, g.vh_scope, g.vh_source].filter(Boolean).join(' · ');
+
+    const meta = [g.genre, g.vh_scope, g.vh_source].filter(Boolean).join(' · ');
     return `<div class="tm-prof-item${isAct ? ' on' : ''}">` +
       `<div class="tm-prof-main">` +
         `<div class="tm-prof-title"><span>${tmEsc(g.name)}</span>${vhBadge}${lineBadge}</div>` +
@@ -4276,37 +4630,35 @@ function tmPaintCfg(s) {
     tmEl('tmCntLines').textContent = tmFmtNum(tot) + ' câu';
   }
   if (tmEl('tmCntHits')) tmEl('tmCntHits').textContent = tmFmtNum((+tr.hits_viethoa || 0) + (+tr.hits_cache || 0));
-  if (tmEl('tmCntOnline')) tmEl('tmCntOnline').textContent = tmFmtNum(+tr.hits_online || 0);
-  if (tmEl('tmHttpBadge')) {
-    tmEl('tmHttpBadge').textContent = tr.http_ready ? 'HTTPS PS5 sẵn sàng' : 'HTTPS chờ khởi tạo';
-    tmEl('tmHttpBadge').style.color = tr.http_ready ? 'var(--accent-green)' : 'var(--accent)';
+  if (tmEl('tmCntLocal')) tmEl('tmCntLocal').textContent = tmFmtNum(+tr.hits_local || 0);
+  const badge = tmEl('tmModelBadge');
+  if (badge) {
+    badge.textContent = !tr.local_only ? t('Cần cập nhật tm_engine.elf')
+      : !tr.local_model_exists ? t('Thiếu tệp AI')
+      : tr.local_model_failed ? t('Không nạp được AI')
+      : tr.local_model_loaded ? t('Đã nạp') : t('Có sẵn, nạp khi cần');
+    badge.style.color = tr.local_model_loaded || (tr.local_model_exists && !tr.local_model_failed)
+      ? 'var(--accent-green)' : 'var(--accent)';
   }
   if (tmEl('tmHwBadge') && s.hw) {
     tmEl('tmHwBadge').textContent = s.hw + (st.hz ? ' · ' + st.hz + ' Hz' : '');
   }
-  if (tmEl('tmNarrationPresets')) {
-    const curNp = (st.tts_enabled === false) ? 'sub_only' : (+tr.mode === 0 ? 'vi_ready' : 'tr_voice');
-    tmEl('tmNarrationPresets').querySelectorAll('[data-np]').forEach(b =>
-      b.classList.toggle('on', b.dataset.np === curNp));
+  const stats = tmEl('tmSpeechStats');
+  if (stats) {
+    const speech = s.tts || {};
+    const wait = speech.start_ms >= 0 ? 'Chờ phát câu gần nhất ' + speech.start_ms + ' ms' : '';
+    const full = speech.overflow > 0 ? 'Số câu vượt hàng đợi ' + speech.overflow : '';
+    stats.textContent = [wait, full].filter(Boolean).join(' · ');
+    stats.style.color = full ? 'var(--accent)' : 'var(--text-dim)';
   }
   if (tmEl('tmActiveGameBanner')) {
-    const gTitle = s.title ? `Game đang chạy: ${s.title}` : 'Đang ở màn hình chính PS5';
-    const pName = tr.active_name ? `Hồ sơ đang bật: ${tr.active_name} (${tmFmtNum(tr.viethoa_lines)} câu Việt hóa · ${tmFmtNum(tr.cache_lines)} câu cache)` : 'Chế độ tự nhận diện hồ sơ';
-    tmEl('tmActiveGameBanner').textContent = gTitle + '  ·  ' + pName;
+    tmEl('tmActiveGameBanner').textContent = !s.title ? t('Vào game, PS5 sẽ tự chọn câu dịch phù hợp.')
+      : (tr.active_name || s.title) + ': ' + (+tr.viethoa_lines
+        ? t('{n} câu có sẵn').replace('{n}', tmFmtNum(tr.viethoa_lines)) : t('chưa có câu sẵn, dùng AI'));
   }
   if (tmEl('tmLastTrErr')) {
-    tmEl('tmLastTrErr').textContent = tr.last_error ? ('Lưu ý gần nhất: ' + tr.last_error) : (tr.last_engine ? `Gần nhất: ${tr.last_engine} · ${Number(tr.last_ms || 0).toFixed(1)} ms` : '');
+    tmEl('tmLastTrErr').textContent = tr.last_error ? t('Lỗi gần nhất') + ': ' + tr.last_error : '';
   }
-
-  const paintKeyStat = (id, has, masked) => {
-    const el = tmEl(id);
-    if (!el) return;
-    el.textContent = has ? ('Đã lưu: ' + masked) : 'Chưa đặt key';
-    el.classList.toggle('empty', !has);
-  };
-  paintKeyStat('tmGeminiStat', tr.has_gemini_key, tr.gemini_masked);
-  paintKeyStat('tmGroqStat', tr.has_groq_key, tr.groq_masked);
-  paintKeyStat('tmCustomStat', tr.has_custom_key, tr.custom_masked);
 
   if (tm.lastActiveProf !== (tr.active_id || '')) {
     tm.lastActiveProf = tr.active_id || '';
@@ -4319,11 +4671,9 @@ function tmPaintCfg(s) {
   if (a && a.closest && a.closest('.tabpane[data-tab="tm"], .tabpane[data-tab="translate"]') &&
       (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT')) return;
 
-  tmEl('tmEnabled').checked = !!s.enabled;
   tmEl('tmDebug').checked = !!s.debug_frames;
   if (tmEl('tmSkipSpeaker') && st.skip_speaker != null) tmEl('tmSkipSpeaker').checked = !!st.skip_speaker;
-  if (tmEl('tmTtsEnabled') && st.tts_enabled != null) tmEl('tmTtsEnabled').checked = !!st.tts_enabled;
-  if (tmEl('tmSubEnabled') && st.sub_enabled != null) tmEl('tmSubEnabled').checked = !!st.sub_enabled;
+  if (tmEl('tmAi') && tr.ai_on != null) tmEl('tmAi').checked = !!tr.ai_on;
   if (tmEl('tmSubCover') && st.sub_cover != null) tmEl('tmSubCover').checked = !!st.sub_cover;
   if (tmEl('tmSubShowSrc') && st.sub_show_src != null) tmEl('tmSubShowSrc').checked = !!st.sub_show_src;
   if (tmEl('tmSubSize') && st.sub_size != null) tmEl('tmSubSize').value = st.sub_size;
@@ -4334,18 +4684,10 @@ function tmPaintCfg(s) {
     tmEl('tmSubColors').querySelectorAll('.tm-cswatch').forEach(b =>
       b.classList.toggle('on', b.dataset.col.toUpperCase() === up));
   }
-  if (tr.mode != null && tmEl('tmTrModeSeg')) {
-    tmEl('tmTrModeSeg').querySelectorAll('.segment-btn').forEach(b =>
-      b.classList.toggle('active', +b.dataset.mode === +tr.mode));
+  if (tr.tr_style != null && tmEl('tmStylePills')) {
+    tmEl('tmStylePills').querySelectorAll('.tm-pill').forEach(b =>
+      b.classList.toggle('on', +b.dataset.style === +tr.tr_style));
   }
-  if (tr.provider && tmEl('tmProviderPills')) {
-    tmEl('tmProviderPills').querySelectorAll('.tm-pill').forEach(b =>
-      b.classList.toggle('on', b.dataset.pv === tr.provider));
-  }
-  if (tmEl('tmGeminiModel') && tr.gemini_model) tmEl('tmGeminiModel').value = tr.gemini_model;
-  if (tmEl('tmGroqModel') && tr.groq_model) tmEl('tmGroqModel').value = tr.groq_model;
-  if (tmEl('tmCustomEndpoint') && tr.custom_endpoint != null) tmEl('tmCustomEndpoint').value = tr.custom_endpoint;
-  if (tmEl('tmCustomModel') && tr.custom_model) tmEl('tmCustomModel').value = tr.custom_model;
   if (tmEl('tmExtraPrompt') && tr.extra_prompt != null) tmEl('tmExtraPrompt').value = tr.extra_prompt;
 
   if (voices.length) {
@@ -4361,56 +4703,36 @@ function tmPaintCfg(s) {
 }
 
 (function initTmCfg() {
-  if (!tmEl('tmEnabled')) return;
-  ['tmEnabled', 'tmDebug', 'tmSkipSpeaker', 'tmTtsEnabled', 'tmSubEnabled', 'tmSubCover', 'tmSubShowSrc', 'tmVoice', 'tmStable'].forEach(id =>
-    tmEl(id) && tmEl(id).addEventListener('change', tmCfgChanged));
-  ['tmSpeed', 'tmVolume', 'tmConf', 'tmSubSize', 'tmSubBg', 'tmSubY'].forEach(id => {
-    if (!tmEl(id)) return;
-    tmEl(id).addEventListener('input', tmCfgChanged);
-    tmEl(id).addEventListener('change', tmCfgChanged);
+  if (!tmEl('tmDebug')) return;
+  tmEl('tmVoice').addEventListener('change', tmRenderVoices);
+  Object.keys(TM_FIELDS).forEach(id => {
+    const el = tmEl(id);
+    if (!el) return;
+    el.addEventListener('change', tmChanged);
+    if (el.type === 'range') el.addEventListener('input', tmChanged);
   });
+  document.querySelectorAll('.tm-modes').forEach(box => box.addEventListener('click', e => {
+    const btn = e.target.closest('[data-pm]');
+    if (btn && !btn.disabled) tmSetMode(btn.dataset.pm);
+  }));
+  if (tmEl('tmSvcOverview')) tmEl('tmSvcOverview').addEventListener('change', e => tmSetMode(e.target.checked ? '' : 'off'));
+  tmPollService();
+  tmEl('tmSavedClear').addEventListener('click', () => tmClearSaved(false));
+  tmEl('tmSavedClearAll').addEventListener('click', () => tmClearSaved(true));
   if (tmEl('tmSubColors')) {
     tmEl('tmSubColors').addEventListener('click', e => {
       const btn = e.target.closest('.tm-cswatch');
       if (!btn) return;
       tmEl('tmSubColors').querySelectorAll('.tm-cswatch').forEach(b => b.classList.toggle('on', b === btn));
-      tmCfgChanged();
+      tmSet({ sub_color: btn.dataset.col });
     });
   }
-  if (tmEl('tmTrModeSeg')) {
-    tmEl('tmTrModeSeg').addEventListener('click', e => {
-      const btn = e.target.closest('[data-mode]');
-      if (!btn) return;
-      tmEl('tmTrModeSeg').querySelectorAll('.segment-btn').forEach(b => b.classList.toggle('active', b === btn));
-      tmCfgChanged();
-    });
-  }
-  if (tmEl('tmProviderPills')) {
-    tmEl('tmProviderPills').addEventListener('click', e => {
-      const btn = e.target.closest('[data-pv]');
-      if (!btn) return;
-      tmEl('tmProviderPills').querySelectorAll('.tm-pill').forEach(b => b.classList.toggle('on', b === btn));
-      tmCfgChanged();
-    });
-  }
-  document.querySelectorAll('[data-gm]').forEach(b => b.addEventListener('click', () => {
-    if (tmEl('tmGeminiModel')) { tmEl('tmGeminiModel').value = b.dataset.gm; tmCfgChanged(); }
-  }));
-  document.querySelectorAll('[data-gqm]').forEach(b => b.addEventListener('click', () => {
-    if (tmEl('tmGroqModel')) { tmEl('tmGroqModel').value = b.dataset.gqm; tmCfgChanged(); }
-  }));
-  document.querySelectorAll('[data-cep]').forEach(b => b.addEventListener('click', () => {
-    if (tmEl('tmCustomEndpoint')) tmEl('tmCustomEndpoint').value = b.dataset.cep;
-    if (tmEl('tmCustomModel')) tmEl('tmCustomModel').value = b.dataset.cmd || '';
-    tmCfgChanged();
-  }));
-  if (tmEl('tmSaveApiBtn')) {
-    tmEl('tmSaveApiBtn').addEventListener('click', () => tmSaveCfg(null, 'Đã lưu cấu hình Dịch & API Key lên PS5'));
-  }
-  if (tmEl('tmGeminiClear')) tmEl('tmGeminiClear').addEventListener('click', () => tmSaveCfg({ gemini_key: '__CLEAR__' }, 'Đã xoá Gemini API Key'));
-  if (tmEl('tmGroqClear')) tmEl('tmGroqClear').addEventListener('click', () => tmSaveCfg({ groq_key: '__CLEAR__' }, 'Đã xoá Groq API Key'));
-  if (tmEl('tmCustomClear')) tmEl('tmCustomClear').addEventListener('click', () => tmSaveCfg({ custom_key: '__CLEAR__' }, 'Đã xoá Custom API Key'));
-
+  tmEl('tmStylePills').addEventListener('click', e => {
+    const btn = e.target.closest('[data-style]');
+    if (!btn) return;
+    tmEl('tmStylePills').querySelectorAll('.tm-pill').forEach(b => b.classList.toggle('on', b === btn));
+    tmSet({ tr_style: +btn.dataset.style });
+  });
   /* QR & Link helpers */
   if (tmEl('tmShowQrTv')) {
     tmEl('tmShowQrTv').addEventListener('click', async () => {
@@ -4447,6 +4769,7 @@ function tmPaintCfg(s) {
       btn.disabled = true;
       btn.textContent = 'Đang nạp...';
       try {
+        if (!(await tmEnsureService())) throw new Error('engine-offline');
         const d = await tmPost('/api/tm/apply_profile', { id: id, apply_regions: true });
         if (!d.ok) throw new Error(d.msg || '');
         tm.server = '';
@@ -4463,6 +4786,7 @@ function tmPaintCfg(s) {
   if (tmEl('tmProfAuto')) {
     tmEl('tmProfAuto').addEventListener('click', async () => {
       try {
+        if (!(await tmEnsureService())) throw new Error('engine-offline');
         const d = await tmPost('/api/tm/apply_profile', { id: 'auto', apply_regions: false });
         if (d.ok) { showToast('Đã chuyển về chế độ tự nhận diện theo TITLE_ID game'); tmPoll(true); }
       } catch (e) {}
@@ -4491,31 +4815,6 @@ function tmPaintCfg(s) {
       } catch (err) {
         if (stEl) stEl.textContent = 'Lỗi nạp TSV: ' + (err.message || err);
         showToast('Không nạp được file TSV', false);
-      }
-    });
-  }
-
-  /* 1-tap Narration Mode Presets (Vietnamese-ready game 0ms mode / Translate+Voice / Subtitle only) */
-  if (tmEl('tmNarrationPresets')) {
-    tmEl('tmNarrationPresets').addEventListener('click', async e => {
-      const card = e.target.closest('[data-np]');
-      if (!card) return;
-      const np = card.dataset.np;
-      tmEl('tmNarrationPresets').querySelectorAll('[data-np]').forEach(b => b.classList.toggle('on', b === card));
-      try {
-        if (np === 'vi_ready') {
-          await tmPost('/api/tm/config', { vi_game_mode: true });
-          showToast('Đã bật chế độ thuyết minh cho game đã sẵn tiếng Việt (0 ms)');
-        } else if (np === 'tr_voice') {
-          await tmPost('/api/tm/config', { vi_game_mode: false, tr_mode: 2, tts_enabled: true, sub_enabled: true, enabled: true });
-          showToast('Đã bật thuyết minh kèm dịch game ngoại ngữ');
-        } else {
-          await tmPost('/api/tm/config', { tts_enabled: false, sub_enabled: true, tr_mode: 2, enabled: true });
-          showToast('Đã chuyển sang chỉ hiện phụ đề dịch trên TV');
-        }
-        tmPoll(true);
-      } catch (err) {
-        showToast('Không đổi được chế độ thuyết minh', false);
       }
     });
   }
@@ -4600,7 +4899,8 @@ function tmPaintCfg(s) {
     const text = tmEl('tmSpeakText').value.trim();
     if (!text) return;
     try {
-      const payload = voiceOverride ? { text: text, voice: voiceOverride } : { text: text };
+      const payload = { text, voice: voiceOverride || tmEl('tmVoice').value,
+                        speed: +tmEl('tmSpeed').value, volume: +tmEl('tmVolume').value };
       const d = await tmPost('/api/tm/speak', payload);
       if (!d.ok) throw new Error(d.msg || '');
       showToast(t('Đang đọc thử giọng'));
@@ -4618,7 +4918,7 @@ function tmPaintCfg(s) {
       const btn = e.target.closest('[data-spd]');
       if (!btn) return;
       tmEl('tmSpeed').value = btn.dataset.spd;
-      tmCfgChanged();
+      tmSet({ speed: +btn.dataset.spd });
     });
   }
   if (tmEl('tmModelTabs')) {
@@ -4629,39 +4929,6 @@ function tmPaintCfg(s) {
       tmRenderVoices();
     });
   }
-  /* Master On/Off Narration & Translation Engine Mode (saves 100% CPU/RAM when off) */
-  const svcIds = ['tmSvcMain', 'tmSvcTranslate', 'tmSvcOverview'];
-  const syncSvcUi = (d) => {
-    const on = !!(d && (d.mode !== false));
-    const run = !!(d && d.running);
-    svcIds.forEach(id => { if (tmEl(id)) tmEl(id).checked = on; });
-    const msg = on
-      ? (run ? 'Đang hoạt động — tiến trình dịch & thuyết minh sẵn sàng.' : 'Đang khởi động tiến trình engine (~2 giây)…')
-      : 'Đã tắt hoàn toàn tiến trình engine (giải phóng 100% CPU/RAM cho game).';
-    if (tmEl('tmSvcStatus')) tmEl('tmSvcStatus').textContent = msg;
-    if (tmEl('tmSvcStatusTr')) tmEl('tmSvcStatusTr').textContent = msg;
-    if (tmEl('tmSvcStatusOv')) tmEl('tmSvcStatusOv').textContent = msg;
-  };
-  const pollSvc = async () => {
-    try { syncSvcUi(await (await fetch('/api/tm/service', { cache: 'no-store' })).json()); } catch (e) {}
-  };
-  pollSvc();
-  svcIds.forEach(id => {
-    const el = tmEl(id);
-    if (!el) return;
-    el.addEventListener('change', async () => {
-      const want = el.checked;
-      svcIds.forEach(k => { if (tmEl(k)) tmEl(k).checked = want; });
-      try {
-        await tmPost('/api/tm/service', { enabled: want });
-        showToast(want ? t('Đang bật tiến trình engine (~2 giây)…') : t('Đã tắt tiến trình engine (0% CPU/RAM)'));
-        syncSvcUi({ mode: want, running: false });
-        setTimeout(() => { pollSvc(); tmPoll(true); }, 2200);
-      } catch (e) {
-        showToast(t('Không đổi được trạng thái dịch vụ'), false);
-      }
-    });
-  });
   if (tmEl('tmVoiceFilter')) {
     tmEl('tmVoiceFilter').addEventListener('click', e => {
       const btn = e.target.closest('[data-g]');
@@ -4680,7 +4947,7 @@ function tmPaintCfg(s) {
       if (!card) return;
       tmEl('tmVoice').value = card.dataset.vid;
       tmRenderVoices();
-      tmCfgChanged();
+      tmSet({ voice: card.dataset.vid });
     });
   }
   tmEl('tmAdd').addEventListener('click', tmAdd);
@@ -4695,16 +4962,6 @@ function tmPaintCfg(s) {
       tmPoll(true);
     } catch (e) {
       showToast(t('Chưa kết nối được dịch vụ thuyết minh'), false);
-    }
-  });
-  if (tmEl('tmQuit')) tmEl('tmQuit').addEventListener('click', async () => {
-    try {
-      await tmPost('/api/tm/quit', {});
-      tmStream(false);
-      showToast(t('Đã đóng dịch vụ thuyết minh (giải phóng cổng 8390)'));
-      setTimeout(() => tmPoll(true), 400);
-    } catch (e) {
-      showToast(t('Dịch vụ thuyết minh đã tắt'), false);
     }
   });
 })();
@@ -4736,8 +4993,8 @@ function tmPaintStatus(s) {
 
 function tmPaintDead() {
   const el = tmEl('tmStat');
-  if (el) el.innerHTML = tmStatLine(false, t('Dịch vụ thuyết minh chưa chạy — bật công tắc tổng ở trên hoặc chép thư mục thuyetminh vào /data/'), TM_BASE);
-  if (!tm.gotFrame) tmMsg(t('Tiến trình engine đang tắt hoặc chưa có khung hình game'));
+  if (el) el.innerHTML = tmStatLine(false, t('Đang tắt hoặc đang khởi động'), TM_BASE);
+  if (!tm.gotFrame) tmMsg(t('Chưa có hình. Chọn một chế độ và vào game.'));
 }
 
 function tmPaintLog(s) {
@@ -4753,7 +5010,8 @@ function tmPaintLog(s) {
     const name = sr ? tmName(sr, x.region) : t('Vùng') + ' ' + ((+x.region || 0) + 1);
     const conf = x.conf != null ? ' · ' + Math.round(x.conf * 100) + '%' : '';
     const ecls = (x.engine === 'viethoa' || x.engine === 'common_ui') ? ' vh' : (x.engine === 'vi_ready' ? ' ok' : '');
-    const eng = x.engine ? `<span class="tm-badge-src${ecls}">${tmEsc(x.engine)}</span>` : '';
+    const from = { viethoa: 'Câu có sẵn', common_ui: 'Câu có sẵn', cache: 'Đã lưu', opus_mt: 'AI', vi_ready: 'Tiếng Việt' }[x.engine] || 'Chưa dịch';
+    const eng = x.engine ? `<span class="tm-badge-src${ecls}">${tmEsc(t(from))}</span>` : '';
     const srcDiff = (x.src && x.src !== x.text) ? `<div style="font-size:11px;color:var(--text-dim);margin-top:2px;">Gốc: ${tmEsc(x.src)}</div>` : '';
     return `<div><b>${tmEsc(name)}</b><span>${eng}${tmEsc(x.text)}${srcDiff}</span><small>${tmAgo(x.ago_ms)}${conf}</small></div>`;
   }).join('');
@@ -4766,7 +5024,12 @@ async function tmPoll(force) {
   try {
     const r = await fetch(TM_BASE + '/api/tm/state', { cache: 'no-store' });
     const s = await r.json();
+    if (!r.ok || !s.settings) throw new Error('off');   /* the proxy answers for a stopped engine */
     tm.state = s;
+    if (!tm.alive) { tm.alive = true; tmPollService(); tmLoadSaved(); }
+    const kept = (s.translate || {}).cache_lines;
+    if (kept !== tm.kept) { tm.kept = kept; if (trVisible()) tmLoadSaved(); }
+    tmPaintMode();
     const first = !tm.loaded;
     tm.loaded = true;
     tmTakeRegions(s, first || force === true && !tm.dirty);
@@ -4776,7 +5039,9 @@ async function tmPoll(force) {
     tmPaintLast();
     if (!tm.streaming && tmVisible()) tmStream(true);
   } catch (e) {
+    if (tm.alive) { tm.alive = false; tmLoadSaved(); }
     tmPaintDead();
+    if (!tm.switching) await tmPollService();
   } finally {
     tm.polling = false;
   }
@@ -4788,6 +5053,7 @@ function trEnter() {
   tmStream(false);
   if (!tm.catalogGames) tmLoadProfiles();
   tmPoll(true);
+  tmLoadSaved();
 }
 function tmEnter() {
   if (!tm.catalogGames) tmLoadProfiles();
@@ -4813,6 +5079,7 @@ document.addEventListener('visibilitychange', () => {
 
 setInterval(() => { if (tmVisible() || trVisible()) tmPoll(false); }, 1000);
 tmRenderAll();
+tmPaintMode();
 if (tmVisible()) tmEnter();
 else if (trVisible()) trEnter();
 else tmLoadProfiles();
@@ -4824,7 +5091,6 @@ else tmLoadProfiles();
 // ---------------------------------------------------------------------------
 // Socket helper: write all bytes
 // ---------------------------------------------------------------------------
-long psvh_cheat_call(const char* cmd, char* out, unsigned out_size);
 long psvh_cheat_stream(const char* head, const char* first, unsigned first_len,
                        long src_fd, unsigned remaining, char* out,
                        unsigned out_size);
@@ -4836,6 +5102,43 @@ static void socket_send_all(long fd, const char* data, size_t len) {
         if (written <= 0) break;
         total += (size_t)written;
     }
+}
+
+/* The game catalog is static data.  Keep it available from the light overlay
+ * even when tm_engine.elf is intentionally stopped to save CPU and RAM. */
+static void serve_tm_catalog(long client_fd) {
+    /* SceShellUI can be sandboxed away from /data on some firmware builds.
+     * Keep the catalog in the payload as a last-resort fallback so the game
+     * picker remains usable even when the engine is stopped or the file open
+     * is denied. The on-disk JSON is still preferred when it is readable. */
+    FILE* f = fopen("/data/thuyetminh/viethoa/catalog_ui.json", "rb");
+    if (!f) {
+        const char* body = psvh::kEmbeddedCatalogJson;
+        const size_t body_size = psvh::kEmbeddedCatalogJsonSize;
+        char hdr[256];
+        int n = snprintf(hdr, sizeof hdr,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n"
+            "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n"
+            "Content-Length: %zu\r\nConnection: close\r\n\r\n", body_size);
+        socket_send_all(client_fd, hdr, (size_t)n);
+        socket_send_all(client_fd, body, body_size);
+        return;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    long size = ftell(f);
+    if (size < 0 || size > (16L * 1024L * 1024L)) { fclose(f); return; }
+    rewind(f);
+    char hdr[256];
+    int n = snprintf(hdr, sizeof hdr,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n"
+        "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n"
+        "Content-Length: %ld\r\nConnection: close\r\n\r\n", size);
+    socket_send_all(client_fd, hdr, (size_t)n);
+    char buf[8192];
+    size_t got;
+    while ((got = fread(buf, 1, sizeof buf, f)) > 0)
+        socket_send_all(client_fd, buf, got);
+    fclose(f);
 }
 
 /* PSVIETHOA: POST /api/cheat/upload?name=<TITLE>_<ver>.<json|shn|mc4> voi than
@@ -4989,6 +5292,8 @@ static void serialize_config_json(const OverlayConfig* cfg, char* out, size_t ma
         "\"pos_h\":%d,"
         "\"offset_x\":%.1f,"
         "\"offset_y\":%.1f,"
+        "\"revision\":%d,"
+        "\"hud_font\":%d,"
         "\"font_size\":%d,"
         "\"bar_height\":%.1f,"
         "\"layout\":%d,"
@@ -4997,6 +5302,8 @@ static void serialize_config_json(const OverlayConfig* cfg, char* out, size_t ma
         "\"cheat_menu\":%s,"
         "\"cheat_combo\":\"%s\","
         "\"cheat_hold_ms\":%d,"
+        "\"edit_combo\":\"%s\","
+        "\"edit_hold_ms\":%d,"
         "\"language\":\"%s\","
         "\"lang\":\"%s\","
         "\"sys_lang\":%d,"
@@ -5009,6 +5316,8 @@ static void serialize_config_json(const OverlayConfig* cfg, char* out, size_t ma
         cfg->position_horizontal,
         cfg->offset_x,
         cfg->offset_y,
+        cfg->revision,
+        cfg->hud_font,
         cfg->font_size,
         cfg->bar_height,
         cfg->hud_layout,
@@ -5017,8 +5326,10 @@ static void serialize_config_json(const OverlayConfig* cfg, char* out, size_t ma
         cfg->cheat_menu_enabled ? "true" : "false",
         cfg->cheat_combo,
         cfg->cheat_hold_ms,
+        psvh_pad_parse_combo(cfg->edit_combo) ? cfg->edit_combo : "OFF",
+        cfg->edit_hold_ms,
         cfg->language[0] ? cfg->language : "auto",
-        g_psvh_lang == PSVH_LANG_VI ? "vi" : "en",
+        psvh_lang_pick(cfg->language, g_bargs.psvh_sys_lang) == PSVH_LANG_VI ? "vi" : "en",
         (int)g_bargs.psvh_sys_lang,
         cfg->bg_visible ? "true" : "false",
         cfg->bg_hex_color,
@@ -5083,8 +5394,10 @@ static int json_get_int(const char* json, const char* key, int def) {
     if (!*p) return def;
     bool neg = false;
     if (*p == '-') { neg = true; p++; }
+    if (*p < '0' || *p > '9') return def;
     int val = 0;
     while (*p >= '0' && *p <= '9') {
+        if (val > 100000000) return def;
         val = val * 10 + (*p - '0');
         p++;
     }
@@ -5135,6 +5448,10 @@ static void parse_config_json(const char* json, OverlayConfig* cfg) {
     cfg->position_horizontal = json_get_int(json, "pos_h", cfg->position_horizontal);
     cfg->offset_x = json_get_float(json, "offset_x", cfg->offset_x);
     cfg->offset_y = json_get_float(json, "offset_y", cfg->offset_y);
+    if (cfg->position_vertical < 0 || cfg->position_vertical > 1) cfg->position_vertical = 0;
+    if (cfg->position_horizontal < 0 || cfg->position_horizontal > 2) cfg->position_horizontal = 0;
+    if (!(cfg->offset_x >= 0 && cfg->offset_x <= 400)) cfg->offset_x = 12;
+    if (!(cfg->offset_y >= 0 && cfg->offset_y <= 200)) cfg->offset_y = 10;
 
     int fs = json_get_int(json, "font_size", cfg->font_size);
     if (fs >= 10 && fs <= 48) cfg->font_size = fs;
@@ -5144,7 +5461,9 @@ static void parse_config_json(const char* json, OverlayConfig* cfg) {
 
     {
         int lay = json_get_int(json, "layout", cfg->hud_layout);
-        if (lay == 0 || lay == 1) cfg->hud_layout = lay;
+        if (lay >= 0 && lay < HUD_LAYOUTS) cfg->hud_layout = lay;
+        int font = json_get_int(json, "hud_font", cfg->hud_font);
+        if (font >= 0 && font < HUD_FONTS) cfg->hud_font = font;
     }
     cfg->fan_auto = json_get_bool(json, "fan_auto", cfg->fan_auto);
     {
@@ -5167,6 +5486,13 @@ static void parse_config_json(const char* json, OverlayConfig* cfg) {
         }
         int hm = json_get_int(json, "cheat_hold_ms", cfg->cheat_hold_ms);
         if (hm >= 0 && hm <= 5000) cfg->cheat_hold_ms = hm;
+        if (json_get_string(json, "edit_combo", cb, sizeof(cb)) &&
+            (!strcmp(cb, "OFF") || psvh_pad_parse_combo(cb) != 0)) {
+            strncpy(cfg->edit_combo, cb, sizeof(cfg->edit_combo) - 1);
+            cfg->edit_combo[sizeof(cfg->edit_combo) - 1] = 0;
+        }
+        hm = json_get_int(json, "edit_hold_ms", cfg->edit_hold_ms);
+        if (hm >= 0 && hm <= 5000) cfg->edit_hold_ms = hm;
     }
     {
         char lg[8];
@@ -5318,10 +5644,17 @@ static void handle_client_http(long client_fd, const char* req, size_t req_len) 
         return;
     }
 
+    auto config_error = [&]() {
+        const char resp[] = "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\n"
+                            "Connection: close\r\n\r\n{\"status\":\"reload\"}";
+        socket_send_all(client_fd, resp, sizeof(resp) - 1);
+    };
     if (strncmp(req, "GET /api/config", 15) == 0) {
+        OverlayConfig current;
+        if (!config_snapshot(&current)) return config_error();
         char* json_buf = (char*)malloc(3072);
         if (!json_buf) return;
-        serialize_config_json(&g_config, json_buf, 3072);
+        serialize_config_json(&current, json_buf, 3072);
         size_t jlen = strlen(json_buf);
 
         char hdr[256];
@@ -5338,51 +5671,59 @@ static void handle_client_http(long client_fd, const char* req, size_t req_len) 
         return;
     }
 
-    if (strncmp(req, "POST /api/config", 16) == 0) {
-        const char* body = strstr(req, "\r\n\r\n");
-        if (body) {
-            body += 4;
-            OverlayConfig new_cfg = g_config;
-            parse_config_json(body, &new_cfg);
-            config_save(&new_cfg, PSVH_CONFIG_PATH);
-            g_config = new_cfg;
-            psvh_lang_refresh();
-            g_config_changed = true;
-            LOG_INFO("Config updated via HTTP Web Settings and marked dirty!");
+    if (strncmp(req, "POST /api/config", 16) == 0 || strncmp(req, "POST /api/reset", 15) == 0) {
+        OverlayConfig next;
+        if (!config_snapshot(&next)) return config_error();
+        const int revision = next.revision;
+        if (strncmp(req, "POST /api/reset", 15) == 0) {
+            config_set_defaults(&next);
+            next.revision = revision;
+        } else {
+            const char* body = strstr(req, "\r\n\r\n");
+            if (!body || json_get_int(body + 4, "revision", revision) != revision)
+                return config_error();
+            parse_config_json(body + 4, &next);
         }
-
-        const char resp[] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
-        socket_send_all(client_fd, resp, sizeof(resp) - 1);
+        ConfigResult result = config_commit(next);
+        if (result == CONFIG_CONFLICT) return config_error();
+        char resp[240];
+        int len = snprintf(resp, sizeof(resp),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n{\"status\":\"ok\",\"revision\":%d,\"saved\":%s}",
+            revision + 1, result == CONFIG_SAVED ? "true" : "false");
+        socket_send_all(client_fd, resp, len);
         return;
     }
 
     /* PSVIETHOA: nhiet do song + muc tieu quat, cho the "lam mat" tren trang. */
     if (strncmp(req, "GET /api/telemetry", 18) == 0) {
-        extern volatile int g_psvh_cpu_temp;
-        extern volatile int g_psvh_soc_temp;
+        HudReadings now;
+        if (!psvh_readings(&now)) return config_error();
         extern volatile int g_psvh_mem_used[2][3];
         extern volatile int g_psvh_mem_total[2][3];
         extern char g_psvh_model[64];
         extern volatile int g_psvh_ram_gb;
         extern volatile unsigned long long g_psvh_physmem;
-        extern volatile int g_psvh_fan_pct;
-        char body[640];
+        const PsvhUiStats ui = psvh_ui_stats();
+        char body[1024];
         int len = snprintf(body, sizeof(body),
             "{\"cpu_c\":%d,\"soc_c\":%d,\"fan_target\":%d,"
-            "\"fan_system_target\":%d,\"fan_pct\":%d,"
+            "\"fan_system_target\":%d,\"fan_pct\":%d,\"fan_status\":%d,"
+            "\"fan_auto\":%s,\"fan_threshold\":%d,\"fps\":%d,\"fps_source\":%d,"
             "\"mem\":{\"vm0_ram\":[%d,%d],\"vm0_vram\":[%d,%d],"
             "\"vm1_ram\":[%d,%d],\"vm1_vram\":[%d,%d]},"
             "\"model\":\"%s\",\"ram_gb\":%d,\"physmem\":%llu,"
+            "\"ui\":{\"ready\":%s,\"frames\":%u,\"batches\":%u,\"last_us\":%u,\"worst_us\":%u},"
             "\"pad_ok\":%s}",
-            g_psvh_cpu_temp, g_psvh_soc_temp,
-            psvh_fan_current_target(), psvh_fan_system_target(),
-            (int)g_psvh_fan_pct,
+            now.cpu, now.soc, now.applied, now.system, now.duty, (int)now.status,
+            now.enabled ? "true" : "false", now.threshold, now.fps, now.source,
             g_psvh_mem_used[0][1], g_psvh_mem_total[0][1],
             g_psvh_mem_used[0][2], g_psvh_mem_total[0][2],
             g_psvh_mem_used[1][1], g_psvh_mem_total[1][1],
             g_psvh_mem_used[1][2], g_psvh_mem_total[1][2],
             g_psvh_model, g_psvh_ram_gb,
             (unsigned long long)g_psvh_physmem,
+            ui.ready ? "true" : "false", ui.frames, ui.batches, ui.last_us, ui.worst_us,
             psvh_cheat_menu_pad_ok() ? "true" : "false");
         char head[192];
         int hlen = snprintf(head, sizeof(head),
@@ -5394,19 +5735,30 @@ static void handle_client_http(long client_fd, const char* req, size_t req_len) 
         return;
     }
 
-    if (strncmp(req, "POST /api/reset", 15) == 0) {
-        OverlayConfig new_cfg;
-        config_set_defaults(&new_cfg);
-        config_save(&new_cfg, PSVH_CONFIG_PATH);
-        g_config = new_cfg;
-        psvh_lang_refresh();
-        g_config_changed = true;
-        LOG_INFO("Config reset to defaults via HTTP Web Settings!");
-
-        const char resp[] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
-        socket_send_all(client_fd, resp, sizeof(resp) - 1);
+#ifdef PSVH_SELFTEST
+    // Test builds only: press buttons from the PC. POST /api/test/pad?<mask>&<ms>
+    if (strncmp(req, "POST /api/test/pad?", 19) == 0) {
+        unsigned mask = 0, ms = 0;
+        sscanf(req + 19, "%x&%u", &mask, &ms);
+        extern void psvh_pad_test_press(uint32_t mask, unsigned ms);
+        psvh_pad_test_press(mask, ms);
+        const char* ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        socket_send_all(client_fd, ok, strlen(ok));
         return;
     }
+#endif
+
+#ifdef PSVH_SELFTEST
+    // Test builds only: lose both listening sockets the way rest mode does.
+    if (strncmp(req, "POST /api/test/drop", 19) == 0) {
+        char reply[32];
+        psvh_cheat_call("TESTDROP\n", reply, sizeof(reply));
+        const char* ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        socket_send_all(client_fd, ok, strlen(ok));
+        __syscall(SYS_close, g_server_fd);
+        return;
+    }
+#endif
 
     // PSVIETHOA: bat/tat dich vu tm_engine.elf (tiet kiem CPU/RAM) qua loader (cong 8387).
     if (strstr(req, " /api/tm/service") != nullptr) {
@@ -5419,8 +5771,8 @@ static void handle_client_http(long client_fd, const char* req, size_t req_len) 
             cmd = want ? "TMSTART\n" : "TMSTOP\n";
         }
         static char svcbuf[1024];
-        long rn = psvh_cheat_call(cmd, svcbuf, sizeof(svcbuf));
-        if (rn <= 0) snprintf(svcbuf, sizeof(svcbuf), "{\"ok\":false,\"mode\":false,\"running\":false}");
+        long rn = psvh_cheat_call(cmd, svcbuf, sizeof(svcbuf), is_post ? 6 : 1);
+        if (rn <= 0) snprintf(svcbuf, sizeof(svcbuf), "{\"ok\":false,\"reachable\":false}");
         char hdr[256];
         int hlen = snprintf(hdr, sizeof(hdr),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n"
@@ -5428,6 +5780,13 @@ static void handle_client_http(long client_fd, const char* req, size_t req_len) 
             "Content-Length: %zu\r\nConnection: close\r\n\r\n", strlen(svcbuf));
         socket_send_all(client_fd, hdr, (size_t)hlen);
         socket_send_all(client_fd, svcbuf, strlen(svcbuf));
+        return;
+    }
+
+    /* Profile metadata is independent of the OCR/TTS process.  Serving it
+     * here keeps the 224-game picker usable while narration is switched off. */
+    if (strncmp(req, "GET /api/tm/profiles", 20) == 0) {
+        serve_tm_catalog(client_fd);
         return;
     }
 
@@ -5635,6 +5994,43 @@ static void handle_client_http(long client_fd, const char* req, size_t req_len) 
     socket_send_all(client_fd, resp, sizeof(resp) - 1);
 }
 
+// A listening socket, or -1. `address` is in network byte order.
+static long open_listener(int port, uint32_t address, int backlog) {
+    long s = __syscall(SYS_socket, AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    int one = 1;
+    __syscall(SYS_setsockopt, s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct bsd_sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_len = sizeof(addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = (uint16_t)(((port & 0xFF) << 8) | ((port >> 8) & 0xFF)); // htons
+    addr.sin_addr = address;
+    if (__syscall(SYS_bind, s, &addr, sizeof(addr)) != 0 || __syscall(SYS_listen, s, backlog) != 0) {
+        __syscall(SYS_close, s);
+        return -1;
+    }
+    return s;
+}
+
+// Rest mode or a lost network kills listening sockets: every accept() fails from
+// then on. Without this the web page and the voice stay dead until a reload, and
+// a second copy of the overlay gets injected because the first one looks gone.
+static void reopen_listener(volatile bool& running, long& fd, int port, uint32_t address, int backlog) {
+    LOG_WARN("Port %d was closed by the system, opening it again", port);
+    if (fd >= 0) __syscall(SYS_close, fd);
+    fd = -1;
+    while (running) {
+        const long s = open_listener(port, address, backlog);
+        if (s >= 0) {
+            fd = s;
+            LOG_INFO("Port %d is open again", port);
+            return;
+        }
+        for (int i = 0; i < 10 && running; i++) usleep(100000);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Worker thread entry point
 // ---------------------------------------------------------------------------
@@ -5650,36 +6046,15 @@ static void* web_server_worker(void* arg) {
         int try_port = candidate_ports[i];
         if (i > 0 && try_port == requested_port) continue;
 
-        long s = __syscall(SYS_socket, AF_INET, SOCK_STREAM, 0);
-        if (s < 0) {
-            LOG_ERROR("Failed to create socket: %ld", s);
-            return nullptr;
+        const long s = open_listener(try_port, 0 /* INADDR_ANY */, 10);
+        if (s >= 0) {
+            g_server_fd = s;
+            actual_port = try_port;
+            g_actual_web_port = try_port;
+            LOG_INFO("Web Server listening on http://0.0.0.0:%d", actual_port);
+            break;
         }
-
-        int opt = 1;
-        __syscall(SYS_setsockopt, s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-        struct bsd_sockaddr_in addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_len = sizeof(addr);
-        addr.sin_family = AF_INET;
-        addr.sin_port = (uint16_t)(((try_port & 0xFF) << 8) | ((try_port >> 8) & 0xFF)); // htons
-        addr.sin_addr = 0; // INADDR_ANY (0.0.0.0)
-
-        long br = __syscall(SYS_bind, s, &addr, sizeof(addr));
-        if (br == 0) {
-            long lr = __syscall(SYS_listen, s, 10);
-            if (lr == 0) {
-                g_server_fd = s;
-                actual_port = try_port;
-                g_actual_web_port = try_port;
-                LOG_INFO("Web Server listening on http://0.0.0.0:%d", actual_port);
-                break;
-            }
-        } else {
-            LOG_WARN("Port %d is busy/unavailable (code %ld). Trying next candidate...", try_port, br);
-        }
-        __syscall(SYS_close, s);
+        LOG_WARN("Port %d is busy/unavailable. Trying next candidate...", try_port);
     }
 
     if (actual_port == 0 || g_server_fd < 0) {
@@ -5694,14 +6069,20 @@ static void* web_server_worker(void* arg) {
         return nullptr;
     }
 
+    int failures = 0;
     while (g_web_running) {
         struct bsd_sockaddr_in client_addr;
         uint32_t client_len = sizeof(client_addr);
         long cfd = __syscall(SYS_accept, g_server_fd, &client_addr, &client_len);
         if (cfd < 0) {
             usleep(20000);
+            if (g_web_running && ++failures >= 5) {
+                reopen_listener(g_web_running, g_server_fd, actual_port, 0, 10);
+                failures = 0;
+            }
             continue;
         }
+        failures = 0;
 
         // Set 3-second receive timeout on client socket
         struct bsd_timeval tv = { 3, 0 };
@@ -5808,40 +6189,33 @@ static void* tm_audio_worker(void*) {
     }
     if (a_init) a_init();
 
-    long sfd = __syscall(SYS_socket, AF_INET, SOCK_STREAM, 0);
-    if (sfd < 0) return nullptr;
-    int one = 1;
-    __syscall(SYS_setsockopt, sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct bsd_sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_len = sizeof(addr);
-    addr.sin_family = AF_INET;
-    addr.sin_port = (uint16_t)(((8391u & 0xFFu) << 8) | ((8391u >> 8) & 0xFFu));
-    addr.sin_addr = 0x0100007Fu; /* 127.0.0.1 */
-    if (__syscall(SYS_bind, sfd, &addr, sizeof(addr)) != 0 ||
-        __syscall(SYS_listen, sfd, 4) != 0) {
-        __syscall(SYS_close, sfd);
-        return nullptr;
-    }
-    g_audio_srv_fd = sfd;
+    constexpr uint32_t loopback = 0x0100007Fu;
+    g_audio_srv_fd = open_listener(8391, loopback, 4);
+    if (g_audio_srv_fd < 0) return nullptr;
     LOG_INFO("tm_audio: nghe 127.0.0.1:8391 trong SceShellUI");
 
     int32_t handle = -1;
     uint8_t* grain = (uint8_t*)malloc(4096);
     if (!grain) {
-        __syscall(SYS_close, sfd);
+        __syscall(SYS_close, g_audio_srv_fd);
         g_audio_srv_fd = -1;
         return nullptr;
     }
 
+    int failures = 0;
     while (g_audio_running) {
         struct bsd_sockaddr_in ca;
         uint32_t clen = sizeof(ca);
-        long cfd = __syscall(SYS_accept, sfd, &ca, &clen);
+        long cfd = __syscall(SYS_accept, g_audio_srv_fd, &ca, &clen);
         if (cfd < 0) {
             usleep(20000);
+            if (g_audio_running && ++failures >= 5) {
+                reopen_listener(g_audio_running, g_audio_srv_fd, 8391, loopback, 4);
+                failures = 0;
+            }
             continue;
         }
+        failures = 0;
         if (handle < 0) {
             int fg_uid = -1;
             if (get_fg) {

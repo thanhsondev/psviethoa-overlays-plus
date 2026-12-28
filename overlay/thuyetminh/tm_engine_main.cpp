@@ -42,7 +42,7 @@ __attribute__((constructor(101))) static void early_mark() {
   boot_mark("1 loaded (before static init)");
 }
 
-static void notify(const char* msg) {
+extern "C" void tm_notify(const char* msg) {
   notify_request_t req;
   memset(&req, 0, sizeof req);
   snprintf(req.message, sizeof req.message, "%s", msg);
@@ -97,12 +97,11 @@ int main() {
   tm_log("==== Thuyet Minh engine " TM_VERSION " pid %d ====", (int)getpid());
   tm_service_ask_old_to_quit();
   if (tm_service_start() != 0) {
-    notify("Thuyết Minh: không mở được cổng 8390");
+    tm_notify("PSVietHoa: không mở được cổng 8390. Khởi động lại PS5 rồi nạp lại.");
     boot_mark("4 port busy");
     return 1;
   }
   boot_mark("4 service up");
-  notify("Thuyết Minh đã chạy.\nCài đặt ở tab Thuyết minh của PSVIETHOA OSD (cổng 8386).");
   while (tm_service_alive()) sleep(1);
   tm_log("engine thoát");
   boot_mark("5 exit");

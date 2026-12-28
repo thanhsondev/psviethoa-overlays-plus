@@ -10,7 +10,7 @@ extern "C" {
 
 /* Khai bao thang thay vi #include psvh_cheat_menu.hpp: header do keo theo ca
  * mono_runtime.hpp, ma file nay khong dinh gi toi Mono. */
-long psvh_cheat_call(const char* cmd, char* out, unsigned out_size);
+long psvh_cheat_call(const char* cmd, char* out, unsigned out_size, int wait_s = 1);
 
 #define SYS_read   3
 #define SYS_write  4
@@ -26,7 +26,60 @@ long psvh_cheat_call(const char* cmd, char* out, unsigned out_size);
 #define O_TRUNC    0x0400
 
 OverlayConfig g_config;
-volatile bool g_config_changed = false;
+// The UI thread owns g_config. The server reads and publishes complete copies.
+// Neither the render loop nor a second editor waits on a disk or network write.
+static OverlayConfig s_latest;
+static bool s_busy;
+static int s_revision;
+
+void config_init_snapshot() {
+    g_config.revision = 1;
+    s_latest = g_config;
+    __atomic_store_n(&s_revision, 1, __ATOMIC_RELEASE);
+}
+
+bool config_snapshot(OverlayConfig* out) {
+    if (__atomic_test_and_set(&s_busy, __ATOMIC_ACQUIRE)) return false;
+    *out = s_latest;
+    __atomic_clear(&s_busy, __ATOMIC_RELEASE);
+    return true;
+}
+
+ConfigResult config_commit(OverlayConfig next) {
+    if (__atomic_test_and_set(&s_busy, __ATOMIC_ACQUIRE)) return CONFIG_CONFLICT;
+    ConfigResult result = CONFIG_CONFLICT;
+    if (next.revision == s_latest.revision) {
+        result = config_save(&next, PSVH_CONFIG_PATH) ? CONFIG_SAVED : CONFIG_TEMPORARY;
+        ++next.revision;
+        s_latest = next;
+        __atomic_store_n(&s_revision, next.revision, __ATOMIC_RELEASE);
+    }
+    __atomic_clear(&s_busy, __ATOMIC_RELEASE);
+    return result;
+}
+
+static bool same_hud(const OverlayConfig& a, const OverlayConfig& b) {
+    if (a.enabled != b.enabled) return false;
+    if (!a.enabled) return true;
+    return a.font_size == b.font_size && a.hud_font == b.hud_font && a.hud_layout == b.hud_layout &&
+        a.bar_height == b.bar_height && a.position_horizontal == b.position_horizontal &&
+        a.position_vertical == b.position_vertical && a.offset_x == b.offset_x && a.offset_y == b.offset_y &&
+        a.bg_visible == b.bg_visible && a.bg_opacity == b.bg_opacity && !strcmp(a.bg_hex_color, b.bg_hex_color) &&
+        !memcmp(a.order, b.order, sizeof(a.order)) && !memcmp(a.metrics, b.metrics, sizeof(a.metrics));
+}
+
+bool config_refresh(bool* hud_changed) {
+    if (hud_changed) *hud_changed = false;
+    if (g_config.revision == __atomic_load_n(&s_revision, __ATOMIC_ACQUIRE)) return false;
+    OverlayConfig next;
+    if (!config_snapshot(&next)) return false;
+    if (hud_changed) *hud_changed = !same_hud(g_config, next);
+    g_config = next;
+    return true;
+}
+
+static const char* const k_layouts[] = {"vertical", "horizontal", "grid", "fps", "edge"};
+static const char* const k_fonts[] = {"regular", "bold", "classic", "digital"};
 
 static bool ci_streq(const char* a, const char* b) {
     if (!a || !b) return false;
@@ -95,7 +148,7 @@ void hex_to_rgb(const char* hex, float* r, float* g, float* b) {
 }
 
 /* PSVIETHOA: ngon ngu dang dung cua payload (menu cheat + trang web). */
-#include "psvh_lang.h"
+#include "../common/psvh_lang.h"
 #include "../common/bootstrap.h"
 extern PayloadBootstrapArgs g_bargs;
 int g_psvh_lang = PSVH_LANG_VI;
@@ -112,72 +165,42 @@ void config_set_defaults(OverlayConfig* cfg) {
     memset(cfg, 0, sizeof(OverlayConfig));
     cfg->enabled = true;
     cfg->position_vertical = 0;   // Top
-    cfg->position_horizontal = 0; // Left
-    cfg->offset_x = 12.0f; // PSVIETHOA: sat goc
-    cfg->offset_y = 10.0f;
-    cfg->font_size = 28;   // PSVIETHOA: 18 qua nho tren TV
-    cfg->bar_height = 34.0f;
-    cfg->hud_layout = 0;     // PSVIETHOA: cot doc kieu RTSS
-    cfg->bg_visible = false;  // PSVIETHOA: mac dinh khong nen
+    cfg->position_horizontal = 1; // Center the strip along the top edge.
+    cfg->offset_x = 12.0f;
+    cfg->offset_y = 0.0f;
+    cfg->font_size = 20;
+    cfg->bar_height = 28.0f;
+    cfg->hud_layout = HUD_EDGE;
+    cfg->hud_font = FONT_REGULAR;
+    cfg->bg_visible = true;
     cfg->fan_auto = false;    // dong vao phan cung -> phai tu bat
     cfg->fan_target = 70;     // can bang
     cfg->cheat_menu_enabled = true;
     strncpy(cfg->cheat_combo, "L1+R1", sizeof(cfg->cheat_combo));
     cfg->cheat_hold_ms = 800; // giu gan mot giay, de khong bung giua tran
+    strncpy(cfg->edit_combo, "OFF", sizeof(cfg->edit_combo));
+    cfg->edit_hold_ms = 1000;
     strncpy(cfg->language, "auto", sizeof(cfg->language) - 1);
     strncpy(cfg->bg_hex_color, "#000000", sizeof(cfg->bg_hex_color));
     cfg->bg_r = 0.0f;
     cfg->bg_g = 0.0f;
     cfg->bg_b = 0.0f;
-    cfg->bg_opacity = 0.70f;
+    cfg->bg_opacity = 0.55f;
     cfg->web_port = 8386;
 
-    // Default order: FPS, CPU, CPU_LOAD, GPU, RAM, VRAM, FAN, IP
     for (int i = 0; i < METRIC_COUNT; i++) {
         cfg->order[i] = i;
-        cfg->metrics[i].type = (MetricType)i;
-        cfg->metrics[i].enabled = true;
-        strncpy(cfg->metrics[i].val_hex, "#FFD93D", sizeof(cfg->metrics[i].val_hex));
-        hex_to_rgb("#FFD93D", &cfg->metrics[i].vr, &cfg->metrics[i].vg, &cfg->metrics[i].vb);
-        cfg->metrics[i].val_auto = true;
+        auto& m = cfg->metrics[i];
+        m.type = (MetricType)i;
+        m.enabled = i == METRIC_FPS || i == METRIC_CPU || i == METRIC_GPU || i == METRIC_FAN;
+        const char* color = i == METRIC_CPU ? "#9FE390" : i == METRIC_GPU ? "#CAB2FF" :
+                            i == METRIC_FAN ? "#FFC578" : "#68D4FF";
+        strcpy(m.hex_color, color);
+        strcpy(m.val_hex, i == METRIC_FPS ? "#7CEECF" : "#F4F9FF");
+        hex_to_rgb(m.hex_color, &m.r, &m.g, &m.b);
+        hex_to_rgb(m.val_hex, &m.vr, &m.vg, &m.vb);
+        m.val_auto = true;
     }
-
-    // Default metric colors
-    strncpy(cfg->metrics[METRIC_FPS].hex_color, "#FFEB3B", sizeof(cfg->metrics[METRIC_FPS].hex_color));
-    hex_to_rgb("#FFEB3B", &cfg->metrics[METRIC_FPS].r, &cfg->metrics[METRIC_FPS].g, &cfg->metrics[METRIC_FPS].b);
-
-    strncpy(cfg->metrics[METRIC_CPU].hex_color, "#66FF66", sizeof(cfg->metrics[METRIC_CPU].hex_color));
-    hex_to_rgb("#66FF66", &cfg->metrics[METRIC_CPU].r, &cfg->metrics[METRIC_CPU].g, &cfg->metrics[METRIC_CPU].b);
-
-    strncpy(cfg->metrics[METRIC_CPU_LOAD].hex_color, "#FFA726", sizeof(cfg->metrics[METRIC_CPU_LOAD].hex_color));
-    hex_to_rgb("#FFA726", &cfg->metrics[METRIC_CPU_LOAD].r, &cfg->metrics[METRIC_CPU_LOAD].g, &cfg->metrics[METRIC_CPU_LOAD].b);
-
-    strncpy(cfg->metrics[METRIC_CPU_CLK].hex_color, "#80D8FF", sizeof(cfg->metrics[METRIC_CPU_CLK].hex_color));
-    hex_to_rgb("#80D8FF", &cfg->metrics[METRIC_CPU_CLK].r, &cfg->metrics[METRIC_CPU_CLK].g, &cfg->metrics[METRIC_CPU_CLK].b);
-
-    strncpy(cfg->metrics[METRIC_GPU].hex_color, "#B366FF", sizeof(cfg->metrics[METRIC_GPU].hex_color));
-    hex_to_rgb("#B366FF", &cfg->metrics[METRIC_GPU].r, &cfg->metrics[METRIC_GPU].g, &cfg->metrics[METRIC_GPU].b);
-
-    strncpy(cfg->metrics[METRIC_GPU_CLK].hex_color, "#EA80FC", sizeof(cfg->metrics[METRIC_GPU_CLK].hex_color));
-    hex_to_rgb("#EA80FC", &cfg->metrics[METRIC_GPU_CLK].r, &cfg->metrics[METRIC_GPU_CLK].g, &cfg->metrics[METRIC_GPU_CLK].b);
-
-    strncpy(cfg->metrics[METRIC_RAM].hex_color, "#FFB34D", sizeof(cfg->metrics[METRIC_RAM].hex_color));
-    hex_to_rgb("#FFB34D", &cfg->metrics[METRIC_RAM].r, &cfg->metrics[METRIC_RAM].g, &cfg->metrics[METRIC_RAM].b);
-
-    strncpy(cfg->metrics[METRIC_VRAM].hex_color, "#E040FB", sizeof(cfg->metrics[METRIC_VRAM].hex_color));
-    hex_to_rgb("#E040FB", &cfg->metrics[METRIC_VRAM].r, &cfg->metrics[METRIC_VRAM].g, &cfg->metrics[METRIC_VRAM].b);
-
-    strncpy(cfg->metrics[METRIC_SSD].hex_color, "#00E5FF", sizeof(cfg->metrics[METRIC_SSD].hex_color));
-    hex_to_rgb("#00E5FF", &cfg->metrics[METRIC_SSD].r, &cfg->metrics[METRIC_SSD].g, &cfg->metrics[METRIC_SSD].b);
-
-    strncpy(cfg->metrics[METRIC_FAN].hex_color, "#33E0FF", sizeof(cfg->metrics[METRIC_FAN].hex_color));
-    hex_to_rgb("#33E0FF", &cfg->metrics[METRIC_FAN].r, &cfg->metrics[METRIC_FAN].g, &cfg->metrics[METRIC_FAN].b);
-
-    strncpy(cfg->metrics[METRIC_POWER].hex_color, "#FF5252", sizeof(cfg->metrics[METRIC_POWER].hex_color));
-    hex_to_rgb("#FF5252", &cfg->metrics[METRIC_POWER].r, &cfg->metrics[METRIC_POWER].g, &cfg->metrics[METRIC_POWER].b);
-
-    strncpy(cfg->metrics[METRIC_IP].hex_color, "#76FF03", sizeof(cfg->metrics[METRIC_IP].hex_color));
-    hex_to_rgb("#76FF03", &cfg->metrics[METRIC_IP].r, &cfg->metrics[METRIC_IP].g, &cfg->metrics[METRIC_IP].b);
 }
 
 static char* trim_str(char* str) {
@@ -202,8 +225,10 @@ static int parse_int(const char* s, int def) {
     if (!*s) return def;
     bool neg = false;
     if (*s == '-') { neg = true; s++; }
+    if (*s < '0' || *s > '9') return def;
     int res = 0;
     while (*s >= '0' && *s <= '9') {
+        if (res > 100000000) return def;
         res = res * 10 + (*s - '0');
         s++;
     }
@@ -287,10 +312,15 @@ static void config_parse_text(OverlayConfig* cfg, char* buf) {
                 float bh = parse_float(val, cfg->bar_height);
                 if (bh >= 20.0f && bh <= 80.0f) cfg->bar_height = bh;
             } else if (ci_streq(key, "layout")) {
-                if (ci_streq(val, "horizontal") || ci_streq(val, "ngang") || ci_streq(val, "1"))
-                    cfg->hud_layout = 1;
-                else if (ci_streq(val, "vertical") || ci_streq(val, "doc") || ci_streq(val, "0"))
-                    cfg->hud_layout = 0;
+                if (ci_streq(val, "ngang")) cfg->hud_layout = HUD_HORIZONTAL;
+                if (ci_streq(val, "doc")) cfg->hud_layout = HUD_VERTICAL;
+                for (int i = 0; i < HUD_LAYOUTS; ++i)
+                    if (ci_streq(val, k_layouts[i]) || (val[0] == '0' + i && !val[1]))
+                        cfg->hud_layout = i;
+            } else if (ci_streq(key, "hud_font")) {
+                for (int i = 0; i < HUD_FONTS; ++i)
+                    if (ci_streq(val, k_fonts[i]) || (val[0] == '0' + i && !val[1]))
+                        cfg->hud_font = i;
             } else if (ci_streq(key, "fan_auto")) {
                 cfg->fan_auto = parse_bool(val, cfg->fan_auto);
             } else if (ci_streq(key, "cheat_menu")) {
@@ -303,6 +333,14 @@ static void config_parse_text(OverlayConfig* cfg, char* buf) {
             } else if (ci_streq(key, "cheat_hold_ms")) {
                 int v = (int)parse_float(val, (float)cfg->cheat_hold_ms);
                 if (v >= 0 && v <= 5000) cfg->cheat_hold_ms = v;
+            } else if (ci_streq(key, "edit_combo")) {
+                if (val && val[0]) {
+                    strncpy(cfg->edit_combo, val, sizeof(cfg->edit_combo) - 1);
+                    cfg->edit_combo[sizeof(cfg->edit_combo) - 1] = 0;
+                }
+            } else if (ci_streq(key, "edit_hold_ms")) {
+                int v = (int)parse_float(val, (float)cfg->edit_hold_ms);
+                if (v >= 0 && v <= 5000) cfg->edit_hold_ms = v;
             } else if (ci_streq(key, "language")) {
                 if (val && (ci_streq(val, "auto") || ci_streq(val, "vi") ||
                             ci_streq(val, "en"))) {
@@ -310,7 +348,7 @@ static void config_parse_text(OverlayConfig* cfg, char* buf) {
                     cfg->language[sizeof(cfg->language) - 1] = 0;
                 }
             } else if (ci_streq(key, "fan_target")) {
-                int v = (int)parse_float(val, (float)cfg->fan_target);
+                int v = parse_int(val, cfg->fan_target);
                 if (v >= 50 && v <= 91) cfg->fan_target = v;
             } else if (ci_streq(key, "bg_visible")) {
                 cfg->bg_visible = parse_bool(val, cfg->bg_visible);
@@ -519,11 +557,14 @@ bool config_save(const OverlayConfig* cfg, const char* path) {
         "font_size = %d\n"
         "bar_height = %.0f\n"
         "layout = %s\n"
+        "hud_font = %s\n"
         "fan_auto = %s\n"
         "fan_target = %d\n"
         "cheat_menu = %s\n"
         "cheat_combo = %s\n"
         "cheat_hold_ms = %d\n"
+        "edit_combo = %s\n"
+        "edit_hold_ms = %d\n"
         "language = %s\n"
         "bg_visible = %s\n"
         "bg_color = %s\n"
@@ -538,12 +579,15 @@ bool config_save(const OverlayConfig* cfg, const char* path) {
         cfg->offset_y,
         cfg->font_size,
         cfg->bar_height,
-        cfg->hud_layout == 1 ? "horizontal" : "vertical",
+        k_layouts[cfg->hud_layout],
+        k_fonts[cfg->hud_font],
         cfg->fan_auto ? "true" : "false",
         cfg->fan_target,
         cfg->cheat_menu_enabled ? "true" : "false",
         cfg->cheat_combo,
         cfg->cheat_hold_ms,
+        cfg->edit_combo,
+        cfg->edit_hold_ms,
         cfg->language[0] ? cfg->language : "auto",
         cfg->bg_visible ? "true" : "false",
         cfg->bg_hex_color,
@@ -584,6 +628,7 @@ bool config_save(const OverlayConfig* cfg, const char* path) {
         LOG_ERROR("Failed to open %s for writing (fd=%ld)", path, fd);
     }
 
+    bool confirmed = false;
     /* Gui sang dich vu trong loader de no ghi ra /data/PSVIETHOA/config.ini.
      * Day la cho DUY NHAT sua tay duoc: /data ma payload thay khong phai
      * /data that, file no tu ghi thi FTP khong nhin thay. */
@@ -594,7 +639,8 @@ bool config_save(const OverlayConfig* cfg, const char* path) {
             memcpy(req + hlen, buf, (size_t)len);
             req[hlen + len] = '\0';
             char ack[64] = {0};
-            if (psvh_cheat_call(req, ack, sizeof(ack)) > 0 && ack[0] == 'O') {
+            if (psvh_cheat_call(req, ack, sizeof(ack)) > 0 && !strncmp(ack, "OK", 2)) {
+                confirmed = true;
                 LOG_INFO("Config da luu ra /data/PSVIETHOA/config.ini");
             } else {
                 LOG_WARN("Khong gui duoc config sang dich vu loader");
@@ -613,5 +659,5 @@ bool config_save(const OverlayConfig* cfg, const char* path) {
         }
     }
 
-    return (fd >= 0);
+    return confirmed;
 }

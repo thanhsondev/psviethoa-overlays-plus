@@ -61,6 +61,7 @@ static const char *const k_cheat_dirs[PSVH_MAX_CHEAT_DIRS] = {
 };
 
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
+static int s_server_fd = -1;
 
 static struct {
   pid_t pid;          /* pid cua game, 0 = khong co game */
@@ -1096,6 +1097,14 @@ static int handle_command(const char *cmd, char *reply, size_t reply_size) {
     return 0;
   }
 
+#ifdef PSVH_SELFTEST
+  if (!strncmp(cmd, "TESTDROP", 8)) {
+    close(s_server_fd); /* what rest mode does to it */
+    snprintf(reply, reply_size, "OK\n");
+    return 0;
+  }
+#endif
+
   if (!strncmp(cmd, "QUIT", 4)) {
     pthread_mutex_lock(&s_lock);
     all_off_locked();
@@ -1240,7 +1249,6 @@ static int handle_command(const char *cmd, char *reply, size_t reply_size) {
 
 /* ------------------------------------------------------------- socket ----- */
 
-static int s_server_fd = -1;
 
 /* PSVIETHOA: CHTPUT <ten> <so byte>\n<noi dung> — luu mot file cheat tai tu
  * kho online vao thu muc cheat. Noi dung co the toi vai MB (file lon nhat
@@ -1322,6 +1330,37 @@ static void handle_cheat_put(int fd, const char *buf, size_t n, char *reply,
            name, want);
 }
 
+/* A listening socket on PSVH_CHEAT_PORT, or -1. */
+static int open_listener(void) {
+  int s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s < 0) return -1;
+
+  int opt = 1;
+  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(PSVH_CHEAT_PORT);
+  /* Nghe tren MOI dia chi, khong rieng 127.0.0.1.
+   *
+   * Luc dau de INADDR_LOOPBACK cho kin, nhung payload nam trong SceShellUI —
+   * mot tien trinh bi nhot sandbox rieng — goi toi 127.0.0.1 cua loader thi
+   * khong toi: loopback cua hai ben khong phai mot. Bang chung: loader bao
+   * "DANG CHAY (cong 8387)" ma /api/cheat/state van tra ve khong goi duoc.
+   *
+   * Mo ra INADDR_ANY thi ca payload lan may khac trong nha deu goi duoc.
+   * Khong phai cong bi mat: no chi nhan vai lenh bat/tat cheat cho game dang
+   * chay tren chinh may nay. */
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+
+  if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(s, 8) != 0) {
+    close(s);
+    return -1;
+  }
+  return s;
+}
+
 static void *control_thread(void *arg) {
   (void)arg;
 
@@ -1340,7 +1379,14 @@ static void *control_thread(void *arg) {
     int fd = accept(s_server_fd, (struct sockaddr *)&peer, &peer_len);
     if (fd < 0) {
       if (errno == EINTR) continue;
-      break;
+      /* Rest mode or a lost network kills this socket. Leaving here would end
+       * the loader and take the mode switch of the TV menu with it. */
+      LOG_WARN("psvh_cheat: cong %d bi dong (loi %d), mo lai", PSVH_CHEAT_PORT, errno);
+      close(s_server_fd);
+      s_server_fd = -1;
+      while (s_running && (s_server_fd = open_listener()) < 0) sleep(1);
+      if (s_server_fd >= 0) LOG_INFO("psvh_cheat: da mo lai cong %d", PSVH_CHEAT_PORT);
+      continue;
     }
 
     /* Thoi gian cho tren ket noi da nhan: mot client im lang khong duoc phep
@@ -1461,7 +1507,7 @@ static void *monitor_thread(void *arg) {
   return NULL;
 }
 
-int psvh_cheat_daemon_alive(void) { return s_running && s_server_fd >= 0; }
+int psvh_cheat_daemon_alive(void) { return s_running; }
 
 void psvh_cheat_daemon_ask_old_to_quit(void) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -1526,36 +1572,9 @@ int psvh_cheat_daemon_start(void) {
 
   ensure_cheat_dir();
 
-  s_server_fd = socket(AF_INET, SOCK_STREAM, 0);
+  s_server_fd = open_listener();
   if (s_server_fd < 0) {
-    LOG_ERROR("psvh_cheat: khong tao duoc socket");
-    return -1;
-  }
-
-  int opt = 1;
-  setsockopt(s_server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-  struct sockaddr_in addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(PSVH_CHEAT_PORT);
-  /* Nghe tren MOI dia chi, khong rieng 127.0.0.1.
-   *
-   * Luc dau de INADDR_LOOPBACK cho kin, nhung payload nam trong SceShellUI —
-   * mot tien trinh bi nhot sandbox rieng — goi toi 127.0.0.1 cua loader thi
-   * khong toi: loopback cua hai ben khong phai mot. Bang chung: loader bao
-   * "DANG CHAY (cong 8387)" ma /api/cheat/state van tra ve khong goi duoc.
-   *
-   * Mo ra INADDR_ANY thi ca payload lan may khac trong nha deu goi duoc.
-   * Khong phai cong bi mat: no chi nhan vai lenh bat/tat cheat cho game dang
-   * chay tren chinh may nay. */
-  addr.sin_addr.s_addr = htonl(INADDR_ANY);
-
-  if (bind(s_server_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-      listen(s_server_fd, 8) != 0) {
     LOG_ERROR("psvh_cheat: khong nghe duoc tren cong %d", PSVH_CHEAT_PORT);
-    close(s_server_fd);
-    s_server_fd = -1;
     return -1;
   }
 
@@ -1567,6 +1586,7 @@ int psvh_cheat_daemon_start(void) {
     LOG_ERROR("psvh_cheat: khong tao duoc luong dieu khien");
     close(s_server_fd);
     s_server_fd = -1;
+    s_running = 0;
     return -1;
   }
   pthread_detach(t);

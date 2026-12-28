@@ -38,19 +38,24 @@ struct MetricItemConfig {
     bool val_auto;
 };
 
+enum HudLayout { HUD_VERTICAL, HUD_HORIZONTAL, HUD_GRID, HUD_FPS, HUD_EDGE, HUD_LAYOUTS };
+enum HudFont { FONT_REGULAR, FONT_BOLD, FONT_CLASSIC, FONT_DIGITAL, HUD_FONTS };
+
 struct OverlayConfig {
+    int revision;            // In-memory only, protects web and gamepad edits.
     bool enabled;
     int position_vertical;   // 0 = Top, 1 = Bottom
     int position_horizontal; // 0 = Left, 1 = Center, 2 = Right
-    float offset_x;          // Default 24.0f
-    float offset_y;          // Default 0.0f
-    int font_size;           // Default 18 (range 12..36)
-    int hud_layout;          // PSVIETHOA: 0 = cot doc (mac dinh), 1 = hang ngang
-    float bar_height;        // Default 34.0f (range 24..60)
-    bool bg_visible;         // PSVIETHOA: default false
+    float offset_x;
+    float offset_y;
+    int font_size;           // 10..48
+    int hud_font;            // HudFont
+    int hud_layout;          // HudLayout
+    float bar_height;        // Minimum row height, 20..80
+    bool bg_visible;         // Hugs the text; the edge layout has no outer margin.
     char bg_hex_color[8];    // Default "#000000"
     float bg_r, bg_g, bg_b;
-    float bg_opacity;        // Default 0.70f (range 0.0..1.0)
+    float bg_opacity;        // Default 0.55f (range 0.0..1.0)
     int web_port;            // PSVIETHOA: default 8386
 
     /* PSVIETHOA: ghi de nhiet do muc tieu cua quat.
@@ -70,6 +75,12 @@ struct OverlayConfig {
     char cheat_combo[64];    // mac dinh "L1+R1"
     int cheat_hold_ms;       // mac dinh 800, pham vi 0..5000
 
+    /* PSVIETHOA: phim tat mo trinh chinh vung doc. Mac dinh "OFF": moi to hop
+     * deu lot vao game (L3+R3 la chieu Rage cua God of War), nen nguoi dung
+     * tu chon to hop game cua ho khong dung. Luon mo duoc tu menu hoac web. */
+    char edit_combo[64];
+    int edit_hold_ms;        // mac dinh 1000, pham vi 0..5000
+
     /* PSVIETHOA: "auto" (theo ngon ngu may PS5: tieng Viet -> Viet, con lai
      * -> Anh), "vi" hoac "en" de ep. Xem common/psvh_lang.h. */
     char language[8];
@@ -80,7 +91,11 @@ struct OverlayConfig {
 };
 
 extern OverlayConfig g_config;
-extern volatile bool g_config_changed;
+enum ConfigResult { CONFIG_SAVED, CONFIG_TEMPORARY, CONFIG_CONFLICT };
+void config_init_snapshot();
+bool config_snapshot(OverlayConfig* out);
+ConfigResult config_commit(OverlayConfig next);
+bool config_refresh(bool* hud_changed = nullptr); // UI thread only
 
 void config_set_defaults(OverlayConfig* cfg);
 

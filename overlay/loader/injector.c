@@ -424,6 +424,14 @@ bool inject_elf_into_pid(pid_t pid, void* elf_data) {
         p_args.mono_thread_attach = resolve_symbol_in_proc(pid, h_mono, "mono_thread_attach");
         p_args.mono_thread_current = resolve_symbol_in_proc(pid, h_mono, "mono_thread_current");
         p_args.mono_thread_detach = resolve_symbol_in_proc(pid, h_mono, "mono_thread_detach");
+        p_args.mono_method_desc_new = resolve_symbol_in_proc(pid, h_mono, "mono_method_desc_new");
+        p_args.mono_method_desc_search_in_class =
+            resolve_symbol_in_proc(pid, h_mono, "mono_method_desc_search_in_class");
+        p_args.mono_class_get_field_from_name =
+            resolve_symbol_in_proc(pid, h_mono, "mono_class_get_field_from_name");
+        p_args.mono_field_get_offset = resolve_symbol_in_proc(pid, h_mono, "mono_field_get_offset");
+        p_args.mono_object_get_class = resolve_symbol_in_proc(pid, h_mono, "mono_object_get_class");
+        p_args.mono_class_get_name = resolve_symbol_in_proc(pid, h_mono, "mono_class_get_name");
 
         LOG_INFO("Mono symbols: root_domain=0x%lx, class_from_name=0x%lx, runtime_invoke=0x%lx, thread_attach=0x%lx",
                  (unsigned long)p_args.mono_get_root_domain, (unsigned long)p_args.mono_class_from_name,

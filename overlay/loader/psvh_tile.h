@@ -17,3 +17,7 @@ int psvh_tile_install_custom(const char *title_id, const unsigned char *icon,
  * thong bao he thong hien no lam icon. Da co va dung kich thuoc thi bo qua.
  * Tra ve 0 khi file san sang. */
 int psvh_logo_install(const char *path);
+
+/* Ghi anh banner va chan menu ra /user/data/PSVIETHOA truoc khi nap overlay.
+ * Thieu anh thi menu tu ve bang khung mau. */
+int psvh_menu_art_install(void);

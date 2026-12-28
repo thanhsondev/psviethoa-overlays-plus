@@ -1,5 +1,5 @@
 /* PSVIETHOA Thuyet Minh & Dich Game PS5 TV Overlay:
- *  - Startup & Menu QR Code Card (http://<ps5_ip>:8386/#tm) right on PS5 TV screen
+ *  - Startup shortcut and on-demand phone pairing card
  *  - Live Translated Vietnamese Subtitle Overlay (Cinema Bottom Bar OR Cover Game Box)
  *  - Debug Region Outlines & On-TV DualSense Region Editor
  *
@@ -8,8 +8,15 @@
 
 #include "psvh_lang.h"
 #include "psvh_pad.hpp"
+#include "psvh_combo.hpp"
 #include "psvh_qr.hpp"
+#include "psvh_tm_menu.hpp"
+#include "psvh_tm_view.hpp"
+#include "psvh_tv_style.hpp"
+#include "psvh_logo.hpp"
+#include "config.hpp"
 #include "../common/log.h"
+#include "psvh_ui.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +39,12 @@ extern "C" long __syscall(long num, ...);
 #define TM_ENGINE_PORT 8390
 
 namespace {
+
+uint64_t view_time_ms() {
+    struct { long sec, nsec; } ts{};
+    __syscall(232 /* clock_gettime */, 4 /* CLOCK_MONOTONIC */, &ts);
+    return (uint64_t)ts.sec * 1000 + ts.nsec / 1000000;
+}
 
 constexpr float kOffscreen = -4000.0f;
 
@@ -127,12 +140,21 @@ struct {
     char applied_vi[640];
     char applied_src[480];
     bool applied_sub_vis;
+    bool sub_placed = false;
+    float sub_px = 0, sub_py = 0; /* top left corner of the subtitle box */
+    tm_view::Layout applied_layout;
 
     /* Startup & Menu QR Code Card state */
-    bool boot_qr_done;
+    bool welcome_shown;
+    uint64_t welcome_until;
+    float welcome_y;
+    bool welcome_first;      // the address card, not a message of the engine
+    bool notice_new;
+    unsigned notice_seq;
+    int notice_packs, notice_saved;
+    char notice_code[16];
     bool qr_built;
-    int  qr_ticks;           /* remaining 50ms ticks to display QR card */
-    int  qr_requested_ticks; /* pending request from boot/menu/web */
+    tm_view::CardTimer qr;
     int  qr_last_sec;
     char qr_built_url[96];
     unsigned last_qr_seq;
@@ -144,8 +166,7 @@ struct {
     TmRegion e[kMax];
     int ecount;
     int hold_ticks;
-    uint64_t combo_since;
-    bool combo_fired;
+    psvh::ComboHold combo;
     bool edit_built;
     int built_sel;
     int built_count;
@@ -170,28 +191,23 @@ enum {
     /* Persistent Subtitle slots */
     R_SUB_ROOT = 24,
     R_SUB_BG = 25,
-    R_SUB_BAR = 26,
-    R_SUB_MAIN_CELL = 27,
-    R_SUB_MAIN_LBL = 28,
-    R_SUB_SRC_CELL = 29,
-    R_SUB_SRC_LBL = 30,
+    R_SUB_CELL0 = 40, /* 40..43 translation, 44..45 original */
+    R_SUB_LBL0 = 46,  /* 46..49 translation, 50..51 original */
 
     /* Startup / Menu QR Card slots */
     R_QR_ROOT = 34,
     R_QR_CNT_CELL = 35,
     R_QR_CNT_LBL = 36,
+    R_WELCOME = 37,
 };
+constexpr int k_src_lines = 2, k_sub_labels = tm_view::max_sub_lines + k_src_lines;
 
 MonoObject*& slot(int i) { return reinterpret_cast<MonoObject*&>(s_roots->slot[i]); }
 
-struct Rgb { float r, g, b; };
-const Rgb C_WHITE = {0.929f, 0.929f, 0.929f}; /* #EDEDED unslop graphite primary */
-const Rgb C_MUTED = {0.631f, 0.631f, 0.651f}; /* #A1A1A6 unslop graphite secondary */
-const Rgb C_GOLD  = {0.898f, 0.722f, 0.294f}; /* #E5B84B restrained cinema amber */
-const Rgb C_GREEN = {0.298f, 0.765f, 0.541f}; /* #4CC38A unslop semantic positive */
-const Rgb C_CARD  = {0.078f, 0.078f, 0.082f}; /* #141415 unslop dark surface */
-const Rgb C_HEAD  = {0.059f, 0.059f, 0.063f}; /* #0F0F10 unslop deepest surface */
-const Rgb C_LINE  = {0.929f, 0.929f, 0.929f}; /* hairline at 10% alpha */
+using tv_style::Rgb;
+constexpr Rgb C_WHITE = tv_style::bright, C_MUTED = tv_style::muted;
+constexpr Rgb C_ACCENT = tv_style::accent, C_CARD = tv_style::ink;
+constexpr Rgb C_HEAD = tv_style::panel, C_LINE = tv_style::muted;
 const Rgb C_PUREW = {1.000f, 1.000f, 1.000f};
 const Rgb C_PUREB = {0.000f, 0.000f, 0.000f};
 
@@ -251,48 +267,12 @@ float cp_advance_em(unsigned cp, bool bold) {
     return 0.53f * bw;
 }
 
-/* Measure exact wrapped Vietnamese/English pixel width & line count for tight subtitle pill */
-void measure_wrapped_u8(const char* str, int fpx, bool bold, float max_w, float* out_w, int* out_lines) {
-    if (!str || !*str) {
-        *out_w = 0.0f;
-        *out_lines = 1;
-        return;
-    }
-    const float sp_px = 0.27f * (float)fpx;
-    float best_w = 0.0f;
-    float cur_w = 0.0f;
-    int lines = 1;
-
-    const char* p = str;
-    while (*p) {
-        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
-        if (!*p) break;
-        if (*p == '\n') {
-            if (cur_w > best_w) best_w = cur_w;
-            cur_w = 0.0f;
-            if (lines < 4) lines++;
-            p++;
-            continue;
-        }
-        float word_w = 0.0f;
-        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
-            unsigned cp = next_u8_cp(p);
-            word_w += cp_advance_em(cp, bold) * (float)fpx;
-        }
-        if (cur_w <= 0.01f) {
-            cur_w = word_w;
-        } else if (cur_w + sp_px + word_w <= max_w || lines >= 4) {
-            cur_w += sp_px + word_w;
-        } else {
-            if (cur_w > best_w) best_w = cur_w;
-            lines++;
-            cur_w = word_w;
-        }
-    }
-    if (cur_w > best_w) best_w = cur_w;
-    if (best_w > max_w) best_w = max_w;
-    *out_w = best_w;
-    *out_lines = lines;
+tm_view::Lines break_text(const char* text, int fpx, bool bold, float limit) {
+    return tm_view::break_lines(text, limit, 0.27f * fpx, [&](const char* p, const char* end) {
+        float w = 0;
+        while (p < end) w += cp_advance_em(next_u8_cp(p), bold) * fpx;
+        return w;
+    });
 }
 
 /* Direct CreateUIColor helpers (NO 16-byte RawUIColor truncation -> 100% GC safe!) */
@@ -395,10 +375,10 @@ void remove_widget(MonoClass* wc, MonoObject*& w) {
     if (!w) return;
     static MonoMethod* rm = nullptr;
     if (!rm && wc) rm = mono_class_get_method_from_name(wc, "RemoveFromParent", 0);
-    if (rm) {
+    if (rm) psvh_ui([&] {
         MonoObject* exc = nullptr;
         mono_runtime_invoke(rm, w, nullptr, &exc);
-    }
+    });
     w = nullptr;
 }
 
@@ -411,7 +391,7 @@ void parse_overlay(const char* t) {
     for (const char* line = t; line && *line;) {
         const char* nl = strchr(line, '\n');
         size_t len = nl ? (size_t)(nl - line) : strlen(line);
-        char buf[1200];
+        char buf[2048];
         if (len >= sizeof(buf)) len = sizeof(buf) - 1;
         memcpy(buf, line, len);
         buf[len] = '\0';
@@ -425,7 +405,18 @@ void parse_overlay(const char* t) {
                 s.have_qr_seq = true;
             } else if (seq != s.last_qr_seq) {
                 s.last_qr_seq = seq;
-                s.qr_requested_ticks = 325; /* ~25 seconds at 80ms cadence */
+                s.qr.pending = 25;
+            }
+        } else if (!strncmp(buf, "notice=", 7)) {
+            unsigned seq = 0;
+            char code[16] = "";
+            int packs = 0, saved = 0;
+            if (sscanf(buf + 7, "%u|%15[^|]|%d|%d", &seq, code, &packs, &saved) == 4 && seq != s.notice_seq) {
+                s.notice_seq = seq;
+                s.notice_packs = packs;
+                s.notice_saved = saved;
+                memcpy(s.notice_code, code, sizeof(code));
+                s.notice_new = true;
             }
         } else if (!strncmp(buf, "sub_cfg=", 8)) {
             char* f[8] = {0};
@@ -460,8 +451,8 @@ void parse_overlay(const char* t) {
             if (nf >= 4) {
                 s.sub_active = atoi(f[0]) != 0 && f[2][0] != '\0';
                 snprintf(s.sub_src_tag, sizeof(s.sub_src_tag), "%s", f[1]);
-                snprintf(s.sub_vi, sizeof(s.sub_vi), "%s", f[2]);
-                snprintf(s.sub_src, sizeof(s.sub_src), "%s", f[3]);
+                tm_view::copy_text(s.sub_vi, f[2]);
+                tm_view::copy_text(s.sub_src, f[3]);
             }
         } else if (!strncmp(buf, "region=", 7) && s.count < kMax) {
             TmRegion& r = s.r[s.count];
@@ -493,6 +484,51 @@ bool poll_engine() {
 }
 
 /* ------------------------------------------- Startup & Menu QR Code Card */
+
+// No QR matrix or countdown labels in the startup path.
+void show_card(MonoDomain* d, MonoClass* pc, MonoClass* lc, MonoObject* root,
+               const char* title, const char* hint) {
+    s.welcome_y = tv_style::notice_y(0, tm_view::welcome_seconds * 1000u);
+    MonoObject* notice = make_container(d, pc, nullptr, 0.0f, s.welcome_y);
+    if (!notice) return;
+    slot(R_WELCOME) = notice;
+    const bool wide = strlen(hint) > 36;   // bytes: Vietnamese letters take two or three
+    const float w = wide ? tm_view::banner_wide : tm_view::banner_w;
+    constexpr float h = tm_view::banner_h;
+    const int hint_size = wide ? 20 : 22;
+    const bool hud_right = g_config.enabled && g_config.position_vertical == 0 &&
+                           g_config.position_horizontal == 2;
+    const float x = hud_right ? 84.0f : 1920.0f - w - 84.0f;
+    constexpr float y = 64.0f;
+    make_rect(d, pc, notice, x, y, w, h, C_CARD, 0.96f);
+    make_rect(d, pc, notice, x, y + h - 4, w, 4, C_ACCENT, 1.0f);
+    for (auto r : tv_style::logo_rects)
+        make_rect(d, pc, notice, x + 22 + 2*r.x, y + 26 + 2*r.y,
+                  2*r.w, 2*r.h, tv_style::logo_colors[r.color], 1.0f);
+    make_rect(d, pc, notice, x + 130, y + 22, 2, 56, C_LINE, 0.25f);
+    make_text(d, pc, lc, notice, x + 154, y + 14, w - 166, 30, 20, C_ACCENT, 1, title, nullptr, 0, 1, true);
+    make_text(d, pc, lc, notice, x + 154, y + 49, w - 166, 36, hint_size, C_WHITE, 1, hint, nullptr);
+    Widget_Append_Child(root, notice);
+}
+
+void show_welcome(MonoDomain* d, MonoClass* pc, MonoClass* lc, MonoObject* root,
+                  const char* ip, int port) {
+    const bool lan = tm_view::lan_address(ip);
+    if (!g_config.cheat_menu_enabled && !lan) return;
+    char title[96], hint[144];
+    if (lan)
+        snprintf(title, sizeof(title), "%s:%d", ip, port > 0 ? port : 8386);
+    else
+        snprintf(title, sizeof(title), "PSVietHoa");
+    const char* combo = psvh_pad_parse_combo(g_config.cheat_combo) ? g_config.cheat_combo : "L1+R1";
+    if (g_config.cheat_menu_enabled) {
+        const char* action = g_config.cheat_hold_ms > 0 ? PSVH_T("Giữ", "Hold") : PSVH_T("Nhấn", "Press");
+        snprintf(hint, sizeof(hint), PSVH_T("%s %s để mở menu", "%s %s to open menu"), action, combo);
+    } else {
+        snprintf(hint, sizeof(hint), "%s", PSVH_T("Mở địa chỉ trên bằng điện thoại", "Open this address on your phone"));
+    }
+    show_card(d, pc, lc, root, title, hint);
+}
 
 void destroy_qr(MonoClass* wc) {
     remove_widget(wc, slot(R_QR_ROOT));
@@ -527,28 +563,24 @@ void build_qr_card(MonoDomain* d, MonoClass* wc, MonoClass* pc, MonoClass* lc,
     }
     slot(R_QR_ROOT) = qroot;
 
-    const float cw = 464.0f, ch = 504.0f;
+    const float cw = tm_view::card_width, ch = tm_view::card_height;
     const float cx = 1920.0f - cw - 36.0f;
     const float cy = 36.0f;
 
-    /* Quiet graphite card + 1px hairline border + header */
-    make_rect(d, pc, qroot, cx - 1.0f, cy - 1.0f, cw + 2.0f, ch + 2.0f, C_LINE, 0.12f);
+    make_rect(d, pc, qroot, cx - 1, cy - 1, cw + 2, ch + 2, C_LINE, 0.16f);
     make_rect(d, pc, qroot, cx, cy, cw, ch, C_CARD, 0.97f);
-    make_rect(d, pc, qroot, cx, cy, cw, 80.0f, C_HEAD, 1.0f);
-    make_rect(d, pc, qroot, cx, cy + 80.0f, cw, 1.0f, C_LINE, 0.10f);
+    make_rect(d, pc, qroot, cx, cy, cw, 70.0f, C_HEAD, 1.0f);
+    make_text(d, pc, lc, qroot, cx + 12, cy + 9, cw - 24, 28, 22,
+              C_WHITE, 1.0f, PSVH_T("Kết nối điện thoại", "Connect your phone"), nullptr, 1, 1, true);
+    make_text(d, pc, lc, qroot, cx + 12, cy + 37, cw - 24, 24, 17,
+              C_MUTED, 1.0f, PSVH_T("Quét mã bằng điện thoại cùng mạng", "Scan from the same Wi-Fi network"), nullptr, 1, 1, false);
 
-    make_text(d, pc, lc, qroot, cx + 20.0f, cy + 14.0f, cw - 40.0f, 28.0f, 22,
-              C_WHITE, 1.0f, "PSVietHoa · Cấu hình trên điện thoại", nullptr, 1, 1, true);
-    make_text(d, pc, lc, qroot, cx + 20.0f, cy + 44.0f, cw - 40.0f, 24.0f, 17,
-              C_MUTED, 1.0f, "Quét mã QR để chọn 223 game Việt hóa và nhập API key", nullptr, 1, 1, false);
-
-    /* Crisp white quiet-zone square + 2D merged dark QR rectangles (~175 rects vs ~440) */
-    const float mod_px = 6.5f;
-    const float grid_px = (float)PsvhQrMatrix::SIZE * mod_px; /* 240.5 px */
-    const float pad_px = 18.0f;
+    const float mod_px = tm_view::module_px;
+    const float grid_px = (float)PsvhQrMatrix::SIZE * mod_px;
+    const float pad_px = tm_view::quiet_px;
     const float box_px = grid_px + pad_px * 2.0f;
-    const float bx = cx + (cw - box_px) * 0.5f;
-    const float by = cy + 100.0f;
+    const float bx = cx + (int)((cw - box_px) * 0.5f);
+    const float by = cy + 82.0f;
 
     make_rect(d, pc, qroot, bx, by, box_px, box_px, C_PUREW, 1.0f);
     const float gx0 = bx + pad_px;
@@ -573,19 +605,19 @@ void build_qr_card(MonoDomain* d, MonoClass* wc, MonoClass* pc, MonoClass* lc,
             make_rect(d, pc, qroot,
                       gx0 + (float)c * mod_px,
                       gy0 + (float)r * mod_px,
-                      (float)(c1 - c) * mod_px + 0.25f,
-                      (float)(r1 - r) * mod_px + 0.25f,
+                      (float)(c1 - c) * mod_px,
+                      (float)(r1 - r) * mod_px,
                       C_PUREB, 1.0f);
         }
     }
     free(tmp);
 
-    const float uy = by + box_px + 16.0f;
-    make_text(d, pc, lc, qroot, cx + 16.0f, uy, cw - 32.0f, 32.0f, 22,
-              C_GOLD, 1.0f, url, nullptr, 1, 1, true);
+    const float uy = by + box_px + 8.0f;
+    make_text(d, pc, lc, qroot, cx + 16.0f, uy, cw - 32.0f, 32.0f, 20,
+              C_ACCENT, 1.0f, url + 7, nullptr, 1, 1, true);
 
     char cnt[128];
-    snprintf(cnt, sizeof(cnt), "Tự ẩn sau %ds  ·  ○ Đóng  ·  L1+R1 Mở menu", secs_left);
+    snprintf(cnt, sizeof(cnt), PSVH_T("○  Đóng  ·  Tự ẩn sau %d giây", "○  Close  ·  Hides in %ds"), secs_left);
     slot(R_QR_CNT_LBL) = make_text(d, pc, lc, qroot, cx + 16.0f, uy + 36.0f, cw - 32.0f, 28.0f, 17,
                                    C_MUTED, 1.0f, cnt, &slot(R_QR_CNT_CELL), 1, 1, false);
 
@@ -603,12 +635,9 @@ void build_qr_card(MonoDomain* d, MonoClass* wc, MonoClass* pc, MonoClass* lc,
 void destroy_sub(MonoClass* wc) {
     remove_widget(wc, slot(R_SUB_ROOT));
     slot(R_SUB_BG) = nullptr;
-    slot(R_SUB_BAR) = nullptr;
-    slot(R_SUB_MAIN_CELL) = nullptr;
-    slot(R_SUB_MAIN_LBL) = nullptr;
-    slot(R_SUB_SRC_CELL) = nullptr;
-    slot(R_SUB_SRC_LBL) = nullptr;
+    for (int i = 0; i < k_sub_labels; ++i) slot(R_SUB_CELL0 + i) = slot(R_SUB_LBL0 + i) = nullptr;
     s.sub_built = false;
+    s.sub_placed = false;
     s.applied_sub_vis = false;
     s.applied_vi[0] = '\0';
     s.applied_src[0] = '\0';
@@ -622,22 +651,30 @@ void ensure_sub_built(MonoDomain* d, MonoClass* pc, MonoClass* lc, MonoObject* r
     MonoObject* sroot = make_container(d, pc, nullptr, kOffscreen, 0.0f);
     if (!sroot) return;
     slot(R_SUB_ROOT) = sroot;
-    slot(R_SUB_BG) = make_rect(d, pc, sroot, 240.0f, 890.0f, 1440.0f, 96.0f, C_CARD, 0.78f);
-    slot(R_SUB_BAR) = make_rect(d, pc, sroot, 240.0f, 890.0f, 4.0f, 96.0f, C_GOLD, 0.95f);
-    slot(R_SUB_SRC_LBL) = make_text(d, pc, lc, sroot, kOffscreen, 0.0f, 1360.0f, 34.0f, 22,
-                                    C_MUTED, 0.90f, "", &slot(R_SUB_SRC_CELL), 1, 2, false);
-    slot(R_SUB_MAIN_LBL) = make_text(d, pc, lc, sroot, 260.0f, 900.0f, 1400.0f, 80.0f, 32,
-                                     C_PUREW, 1.0f, "", &slot(R_SUB_MAIN_CELL), 1, 4, true);
+    slot(R_SUB_BG) = make_rect(d, pc, sroot, 240.0f, 890.0f, 1440.0f, 96.0f, C_PUREB, 1.0f);
+    for (int i = 0; i < k_sub_labels; ++i) {
+        const bool src = i >= tm_view::max_sub_lines;
+        slot(R_SUB_LBL0 + i) = make_text(d, pc, lc, sroot, kOffscreen, 0.0f, 1400.0f, 40.0f, src ? 22 : 32,
+                                         src ? C_MUTED : C_PUREW, 1.0f, "", &slot(R_SUB_CELL0 + i), 1, 1, !src);
+    }
     Widget_Append_Child(root, sroot);
     s.applied_sub_size = 32;
-    s.applied_sub_bg = 78;
+    s.applied_sub_bg = 100;
     snprintf(s.applied_sub_color, sizeof(s.applied_sub_color), "#FFFFFF");
     s.applied_sub_vis = false;
     s.sub_built = true;
 }
 
-void update_sub_ui(MonoDomain* d, MonoClass* pc, MonoClass* lc, MonoObject* root, bool hide_for_overlay) {
-    bool want = !hide_for_overlay && s.engine_ok && s.enabled && s.sub_cfg_on && s.sub_active && s.sub_vi[0];
+/* Slide the finished subtitle in, or out while the menu would cover it. */
+void show_sub(MonoClass* pc, bool menu_open) {
+    const bool vis = !(menu_open && tv_style::menu_covers(s.sub_px, s.sub_py));
+    if (vis == s.applied_sub_vis) return;
+    Set_Property(pc, slot(R_SUB_ROOT), "X", vis ? 0.0f : kOffscreen);
+    s.applied_sub_vis = vis;
+}
+
+void update_sub_ui(MonoDomain* d, MonoClass* pc, MonoClass* lc, MonoObject* root, bool menu_open) {
+    bool want = !s.open && s.engine_ok && s.enabled && s.sub_cfg_on && s.sub_active && s.sub_vi[0];
     if (!want) {
         if (s.sub_built && s.applied_sub_vis && slot(R_SUB_ROOT)) {
             Set_Property(pc, slot(R_SUB_ROOT), "X", kOffscreen);
@@ -651,75 +688,64 @@ void update_sub_ui(MonoDomain* d, MonoClass* pc, MonoClass* lc, MonoObject* root
 
     int fpx = s.sub_size >= 18 ? s.sub_size : 32;
     if (fpx > 56) fpx = 56;
+    const int src_px = fpx * 70 / 100 < 16 ? 16 : fpx * 70 / 100;
     if (fpx != s.applied_sub_size) {
-        MonoObject* f_main = CreateUIFont(fpx, 0, 2);
-        if (f_main && slot(R_SUB_MAIN_LBL)) Set_Property_Invoke(lc, slot(R_SUB_MAIN_LBL), "Font", f_main);
-        int spx = fpx * 70 / 100;
-        if (spx < 16) spx = 16;
-        MonoObject* f_src = CreateUIFont(spx, 0, 0);
-        if (f_src && slot(R_SUB_SRC_LBL)) Set_Property_Invoke(lc, slot(R_SUB_SRC_LBL), "Font", f_src);
+        for (int i = 0; i < k_sub_labels; ++i) {
+            const bool src = i >= tm_view::max_sub_lines;
+            MonoObject* font = CreateUIFont(src ? src_px : fpx, 0, src ? 0 : 2);
+            if (font && slot(R_SUB_LBL0 + i)) Set_Property_Invoke(lc, slot(R_SUB_LBL0 + i), "Font", font);
+        }
         s.applied_sub_size = fpx;
     }
 
     int bg_pct = s.sub_bg < 0 ? 0 : (s.sub_bg > 100 ? 100 : s.sub_bg);
     if (bg_pct != s.applied_sub_bg && slot(R_SUB_BG)) {
-        MonoObject* bc = CreateUIColor(C_CARD.r, C_CARD.g, C_CARD.b, (float)bg_pct / 100.0f);
+        MonoObject* bc = CreateUIColor(0.0f, 0.0f, 0.0f, (float)bg_pct / 100.0f);
         if (bc) Set_Property_Invoke(pc, slot(R_SUB_BG), "BackgroundColor", bc);
         s.applied_sub_bg = bg_pct;
     }
 
-    if (strcmp(s.sub_color, s.applied_sub_color) != 0 && slot(R_SUB_MAIN_LBL)) {
-        Rgb tc = parse_hex_rgb(s.sub_color);
-        MonoObject* col = CreateUIColor(tc.r, tc.g, tc.b, 1.0f);
-        if (col) Set_Property_Invoke(lc, slot(R_SUB_MAIN_LBL), "TextColor", col);
+    if (strcmp(s.sub_color, s.applied_sub_color) != 0) {
+        const Rgb tc = parse_hex_rgb(s.sub_color);
+        for (int i = 0; i < tm_view::max_sub_lines; ++i) {
+            MonoObject* col = CreateUIColor(tc.r, tc.g, tc.b, 1.0f);
+            if (col && slot(R_SUB_LBL0 + i)) Set_Property_Invoke(lc, slot(R_SUB_LBL0 + i), "TextColor", col);
+        }
         snprintf(s.applied_sub_color, sizeof(s.applied_sub_color), "%s", s.sub_color);
     }
 
     bool has_src = s.sub_show_src && s.sub_src[0] != '\0' && strcmp(s.sub_src, s.sub_vi) != 0;
     const char* src_txt = has_src ? s.sub_src : "";
 
-    if (strcmp(s.sub_vi, s.applied_vi) != 0 && slot(R_SUB_MAIN_LBL)) {
-        Set_Property(lc, slot(R_SUB_MAIN_LBL), "Text", mono_string_new(d, s.sub_vi));
-        snprintf(s.applied_vi, sizeof(s.applied_vi), "%s", s.sub_vi);
+    tm_view::Layout layout{fpx, s.sub_y, s.sub_bx, s.sub_by, s.sub_bw, s.sub_bh, s.sub_cover};
+    if (s.sub_placed && layout.matches(s.applied_layout) &&
+        !strcmp(s.sub_vi, s.applied_vi) && !strcmp(src_txt, s.applied_src)) {
+        show_sub(pc, menu_open);
+        return;
     }
-    if (strcmp(src_txt, s.applied_src) != 0 && slot(R_SUB_SRC_LBL)) {
-        Set_Property(lc, slot(R_SUB_SRC_LBL), "Text", mono_string_new(d, src_txt));
-        snprintf(s.applied_src, sizeof(s.applied_src), "%s", src_txt);
-    }
+    s.applied_layout = layout;
+    snprintf(s.applied_vi, sizeof(s.applied_vi), "%s", s.sub_vi);
+    snprintf(s.applied_src, sizeof(s.applied_src), "%s", src_txt);
 
-    /* Tight text-hugging layout: background box ONLY wraps the translated Vietnamese text
-     * ("viền chỉ cần to bằng chữ việt hóa thôi") in BOTH cover mode and cinema bar mode! */
-    int spx = fpx * 70 / 100;
-    if (spx < 16) spx = 16;
-
-    float max_wrap_w = 1360.0f;
-    if (s.sub_cover && s.sub_bw >= 260) {
-        /* Allow natural wrapping near region width, but never stretch background wider than the text */
-        float cw = (float)s.sub_bw + 80.0f;
-        if (cw < 520.0f) cw = 520.0f;
-        if (cw > 1380.0f) cw = 1380.0f;
-        max_wrap_w = cw;
-    }
-
-    float vi_w = 0.0f;
-    int nlines = 1;
-    measure_wrapped_u8(s.sub_vi, fpx, true, max_wrap_w, &vi_w, &nlines);
-
-    float src_w = 0.0f;
-    int src_lines = 1;
-    if (has_src) {
-        measure_wrapped_u8(src_txt, spx, false, max_wrap_w, &src_w, &src_lines);
-        if (src_lines > 2) src_lines = 2;
-    }
+    /* The box is only as large as the text, wherever it is placed. The width of
+     * the game's own line does not limit it: that cut short lines to pieces. */
+    constexpr float line_limit = 1500.0f;
+    const tm_view::Lines vi = break_text(s.sub_vi, fpx, true, line_limit);
+    tm_view::Lines src = break_text(src_txt, src_px, false, line_limit);
+    if (src.count > k_src_lines) src.count = k_src_lines;
+    const float vi_w = vi.width(), src_w = src.width();
 
     float content_w = (has_src && src_w > vi_w) ? src_w : vi_w;
     if (content_w < 28.0f) content_w = 28.0f;
 
-    const float pad_x = (float)fpx * 0.36f < 10.0f ? 10.0f : (float)fpx * 0.36f;
-    const float pad_y = (float)fpx * 0.16f < 4.0f ? 4.0f : (float)fpx * 0.16f;
-    const float line_h = (float)fpx * 1.18f;
-    const float main_h = (float)nlines * line_h;
-    const float src_h = has_src ? ((float)src_lines * ((float)spx * 1.18f) + 3.0f) : 0.0f;
+    /* The width is an estimate: a little slack keeps the glyphs off the edge. */
+    content_w *= 1.06f;
+    const float pad_x = (float)fpx * 0.75f;
+    const float pad_y = (float)fpx * 0.34f;
+    const float line_h = (float)fpx * 1.26f;
+    const float src_line_h = (float)src_px * 1.26f;
+    const float main_h = (float)vi.count * line_h;
+    const float src_h = has_src ? src.count * src_line_h + (float)fpx * 0.20f : 0.0f;
 
     float box_w = content_w + pad_x * 2.0f;
     if (box_w > 1760.0f) box_w = 1760.0f;
@@ -734,7 +760,7 @@ void update_sub_ui(MonoDomain* d, MonoClass* pc, MonoClass* lc, MonoObject* root
     } else {
         float target_bottom = (float)(s.sub_y > 150 ? s.sub_y : 928) + 42.0f;
         if (target_bottom > 1054.0f) target_bottom = 1054.0f;
-        box_y = target_bottom - box_h;
+        box_y = tm_view::beside(target_bottom, box_h, s.sub_by, s.sub_bh);
     }
 
     float box_x = box_cx - box_w * 0.5f;
@@ -744,30 +770,31 @@ void update_sub_ui(MonoDomain* d, MonoClass* pc, MonoClass* lc, MonoObject* root
     if (box_y + box_h > 1060.0f) box_y = 1060.0f - box_h;
 
     place(pc, slot(R_SUB_BG), box_x, box_y, box_w, box_h);
-    /* Hide accent side bar for a clean, tight native subtitle box & zero per-tick UIColor alloc */
-    place(pc, slot(R_SUB_BAR), kOffscreen, 0.0f, 2.0f, 10.0f);
 
-    /* Center label cells on box_cx with +36px slack so short words (<200px) stay dead-center
-     * inside their tight pill and 1-line strings never wrap prematurely */
-    float lbl_w = content_w + 36.0f;
-    if (lbl_w < 220.0f) lbl_w = 220.0f;
-    if (lbl_w > max_wrap_w + 36.0f) lbl_w = max_wrap_w + 36.0f;
-    float lbl_x = box_cx - lbl_w * 0.5f;
-
-    if (has_src) {
-        place_cell_lbl(pc, lc, slot(R_SUB_SRC_CELL), slot(R_SUB_SRC_LBL),
-                       lbl_x, box_y + pad_y - 1.0f, lbl_w, src_h + 4.0f, src_lines + 1);
-    } else {
-        place_cell_lbl(pc, lc, slot(R_SUB_SRC_CELL), slot(R_SUB_SRC_LBL),
-                       kOffscreen, 0.0f, 220.0f, 28.0f, 1);
+    /* One widget per line, much wider than its text, so none of them ever wraps. */
+    const float lbl_w = content_w * 1.25f + 120.0f;
+    for (int i = 0; i < k_sub_labels; ++i) {
+        const bool original = i >= tm_view::max_sub_lines;
+        const int line = original ? i - tm_view::max_sub_lines : i;
+        const tm_view::Lines& lines = original ? src : vi;
+        MonoObject *cell = slot(R_SUB_CELL0 + i), *lbl = slot(R_SUB_LBL0 + i);
+        if (line >= lines.count) {
+            if (cell) Set_Property(pc, cell, "X", kOffscreen);
+            continue;
+        }
+        char text[640];
+        snprintf(text, sizeof(text), "%.*s", lines.part[line].bytes,
+                 (original ? src_txt : s.sub_vi) + lines.part[line].at);
+        if (lbl) Set_Property(lc, lbl, "Text", mono_string_new(d, text));
+        const float h = original ? src_line_h : line_h;
+        place_cell_lbl(pc, lc, cell, lbl, box_cx - lbl_w * 0.5f,
+                       box_y + pad_y + (original ? 0.0f : src_h) + line * h, lbl_w, h, 1);
     }
-    place_cell_lbl(pc, lc, slot(R_SUB_MAIN_CELL), slot(R_SUB_MAIN_LBL),
-                   lbl_x, box_y + pad_y + src_h - 1.0f, lbl_w, main_h + 6.0f, nlines + 1);
 
-    if (!s.applied_sub_vis) {
-        Set_Property(pc, slot(R_SUB_ROOT), "X", 0.0f);
-        s.applied_sub_vis = true;
-    }
+    s.sub_px = box_x;
+    s.sub_py = box_y;
+    s.sub_placed = true;
+    show_sub(pc, menu_open);
 }
 
 /* ------------------------------------------------------- debug frames */
@@ -783,19 +810,12 @@ unsigned dbg_signature() {
     return h;
 }
 
-void add_dashes(MonoDomain* d, MonoClass* pc, MonoObject* parent, const TmRegion& r,
-                Rgb c, float dash, float gap, float th) {
-    const float x0 = (float)r.x, y0 = (float)r.y, x1 = (float)(r.x + r.w), y1 = (float)(r.y + r.h);
-    for (float x = x0; x < x1; x += dash + gap) {
-        float w = (x + dash > x1) ? x1 - x : dash;
-        make_rect(d, pc, parent, x, y0, w, th, c, 0.9f);
-        make_rect(d, pc, parent, x, y1 - th, w, th, c, 0.9f);
-    }
-    for (float y = y0 + th; y < y1 - th; y += dash + gap) {
-        float h = (y + dash > y1 - th) ? (y1 - th) - y : dash;
-        make_rect(d, pc, parent, x0, y, th, h, c, 0.9f);
-        make_rect(d, pc, parent, x1 - th, y, th, h, c, 0.9f);
-    }
+// A constant four edges per region, regardless of screen size.
+void outline(MonoDomain* d, MonoClass* pc, MonoObject* parent, const TmRegion& r, Rgb color) {
+    make_rect(d, pc, parent, r.x, r.y, r.w, 2, color, 0.9f);
+    make_rect(d, pc, parent, r.x, r.y + r.h - 2, r.w, 2, color, 0.9f);
+    make_rect(d, pc, parent, r.x, r.y + 2, 2, r.h - 4, color, 0.9f);
+    make_rect(d, pc, parent, r.x + r.w - 2, r.y + 2, 2, r.h - 4, color, 0.9f);
 }
 
 void build_debug(MonoDomain* d, MonoClass* pc, MonoClass* lc, MonoObject* root) {
@@ -805,11 +825,11 @@ void build_debug(MonoDomain* d, MonoClass* pc, MonoClass* lc, MonoObject* root) 
     for (int i = 0; i < s.count; i++) {
         const TmRegion& r = s.r[i];
         if (!r.on) continue;
-        float perim = 2.0f * (float)(r.w + r.h);
-        float dash = perim > 2000.0f ? 48.0f : 30.0f, gap = dash * 0.55f;
-        add_dashes(d, pc, droot, r, C_WHITE, dash, gap, 3.0f);
-        float ly = r.y >= 34 ? (float)r.y - 32.0f : (float)(r.y + r.h + 4);
-        make_text(d, pc, lc, droot, (float)r.x, ly, 600.0f, 30.0f, 22, C_WHITE, 1.0f, r.name, nullptr);
+        outline(d, pc, droot, r, C_ACCENT);
+        float x = r.x > 1616 ? 1616.0f : (float)r.x;
+        float y = r.y >= 36 ? (float)r.y - 34 : (float)r.y + 2;
+        make_rect(d, pc, droot, x, y, 304, 34, C_CARD, 0.93f);
+        make_text(d, pc, lc, droot, x + 12, y + 1, 280, 32, 20, C_WHITE, 1, r.name, nullptr);
     }
     Widget_Append_Child(root, droot);
 }
@@ -827,23 +847,48 @@ void clamp(TmRegion& r) {
     if (r.y + r.h > 1080) r.y = 1080 - r.h;
 }
 
+static tm_view::Box s_editor_boxes[R_CHIP_CELL + 1];
+static int s_controls_y;
+constexpr float kEditorWidth = 1120.0f;
+constexpr float kEditorX = (1920.0f - kEditorWidth) / 2;
+
+// Moving a region changes its position, but usually not its size.
+void place_editor(MonoClass* pc, int id, float x, float y, float w, float h) {
+    if (!slot(id)) return;
+    unsigned diff = s_editor_boxes[id].changes({x, y, w, h});
+    if (diff & 1) Set_Property(pc, slot(id), "X", x);
+    if (diff & 2) Set_Property(pc, slot(id), "Y", y);
+    if (diff & 4) Set_Property(pc, slot(id), "Width", w);
+    if (diff & 8) Set_Property(pc, slot(id), "Height", h);
+}
+
 void place_selected(MonoClass* pc) {
     if (s.sel < 0 || s.sel >= s.ecount) return;
     const TmRegion& r = s.e[s.sel];
-    const float x = (float)r.x, y = (float)r.y, w = (float)r.w, h = (float)r.h, t = 4.0f;
-    place(pc, slot(R_FILL), x, y, w, h);
-    place(pc, slot(R_EDGE0 + 0), x, y, w, t);
-    place(pc, slot(R_EDGE0 + 1), x, y + h - t, w, t);
-    place(pc, slot(R_EDGE0 + 2), x, y, t, h);
-    place(pc, slot(R_EDGE0 + 3), x + w - t, y, t, h);
-    const float hs = 16.0f, o = hs / 2.0f;
-    place(pc, slot(R_HANDLE0 + 0), x - o, y - o, hs, hs);
-    place(pc, slot(R_HANDLE0 + 1), x + w - o, y - o, hs, hs);
-    place(pc, slot(R_HANDLE0 + 2), x - o, y + h - o, hs, hs);
-    place(pc, slot(R_HANDLE0 + 3), x + w - o, y + h - o, hs, hs);
-    float cy = y >= 40 ? y - 38.0f : y + h + 4.0f;
-    place(pc, slot(R_CHIP), x, cy, 300.0f, 34.0f);
-    place(pc, slot(R_CHIP_CELL), x + 10.0f, cy + 3.0f, 280.0f, 30.0f);
+    const float x = (float)r.x, y = (float)r.y, w = (float)r.w, h = (float)r.h, t = 3.0f;
+    place_editor(pc, R_FILL, x, y, w, h);
+    place_editor(pc, R_EDGE0 + 0, x, y, w, t);
+    place_editor(pc, R_EDGE0 + 1, x, y + h - t, w, t);
+    place_editor(pc, R_EDGE0 + 2, x, y, t, h);
+    place_editor(pc, R_EDGE0 + 3, x + w - t, y, t, h);
+    const float hs = 12.0f, o = hs / 2.0f;
+    place_editor(pc, R_HANDLE0 + 0, x - o, y - o, hs, hs);
+    place_editor(pc, R_HANDLE0 + 1, x + w - o, y - o, hs, hs);
+    place_editor(pc, R_HANDLE0 + 2, x - o, y + h - o, hs, hs);
+    place_editor(pc, R_HANDLE0 + 3, x + w - o, y + h - o, hs, hs);
+    const float cx = x > 1616 ? 1616.0f : x;
+    float cy = y >= 44 ? y - 42.0f : y + h + 8.0f;
+    if (cy > 1044) cy = y + 8;
+    place_editor(pc, R_CHIP, cx, cy, 304, 34);
+    place_editor(pc, R_CHIP_CELL, cx + 12, cy + 1, 280, 32);
+    int dock = tm_view::controls_y(r.y, r.h);
+    if (dock != s_controls_y) {
+        s_controls_y = dock;
+        const int ids[] = {R_BAR, R_BAR_CELL0, R_BAR_CELL1, R_BAR_CELL2};
+        const int offsets[] = {0, 12, 54, 12};
+        for (int i = 0; i < 4; ++i)
+            if (slot(ids[i])) Set_Property(pc, slot(ids[i]), "Y", (float)(dock + offsets[i]));
+    }
 }
 
 void destroy_editor(MonoClass* wc) {
@@ -862,6 +907,10 @@ void destroy_editor(MonoClass* wc) {
 }
 
 void build_editor(MonoDomain* d, MonoClass* wc, MonoClass* pc, MonoClass* lc, MonoObject* root) {
+    if (!g_psvh_ui.running()) {
+        psvh_ui([&] { build_editor(d, wc, pc, lc, root); });
+        return;
+    }
     destroy_editor(wc);
     /* Build ALL editor widgets inside detached container eroot first, then attach in 1 atomic call! */
     MonoObject* eroot = make_container(d, pc, nullptr);
@@ -870,42 +919,39 @@ void build_editor(MonoDomain* d, MonoClass* wc, MonoClass* pc, MonoClass* lc, Mo
     for (int i = 0; i < s.ecount; i++) {
         if (i == s.sel) continue;
         const TmRegion& r = s.e[i];
-        make_rect(d, pc, eroot, (float)r.x, (float)r.y, (float)r.w, 2.0f, C_WHITE, 0.8f);
-        make_rect(d, pc, eroot, (float)r.x, (float)(r.y + r.h - 2), (float)r.w, 2.0f, C_WHITE, 0.8f);
-        make_rect(d, pc, eroot, (float)r.x, (float)r.y, 2.0f, (float)r.h, C_WHITE, 0.8f);
-        make_rect(d, pc, eroot, (float)(r.x + r.w - 2), (float)r.y, 2.0f, (float)r.h, C_WHITE, 0.8f);
+        outline(d, pc, eroot, r, C_MUTED);
         make_text(d, pc, lc, eroot, (float)r.x, (float)(r.y + 4), 400.0f, 28.0f, 20,
                   C_WHITE, 1.0f, r.name, nullptr);
     }
-    const float bx = 330.0f, by = 16.0f, bw = 1260.0f, bh = 118.0f;
-    slot(R_BAR) = make_rect(d, pc, eroot, bx, by, bw, bh, C_CARD, 0.94f);
     if (s.sel < 0 || s.sel >= s.ecount) s.sel = 0;
-    char title[160];
+    s_controls_y = s.ecount ? tm_view::controls_y(s.e[s.sel].y, s.e[s.sel].h) : tm_view::edge;
+    const float bx = kEditorX, by = (float)s_controls_y, bw = kEditorWidth;
+    slot(R_BAR) = make_rect(d, pc, eroot, bx, by, bw, tm_view::control_h, C_CARD, 0.97f);
+    char title[120];
     if (s.ecount > 0)
-        snprintf(title, sizeof(title), "%s — %s (%d/%d)",
-                 PSVH_T("Chỉnh vùng đọc chữ", "Edit read region"), s.e[s.sel].name, s.sel + 1, s.ecount);
+        snprintf(title, sizeof(title), PSVH_T("Vùng %02d / %02d   ·   Hãy tạm dừng game", "Area %02d / %02d   ·   Pause the game first"),
+                 s.sel + 1, s.ecount);
     else
-        snprintf(title, sizeof(title), "%s", PSVH_T("Chưa có vùng — bấm △ để thêm", "No region — press △ to add one"));
-    slot(R_BAR_LBL0) = make_text(d, pc, lc, eroot, bx + 24.0f, by + 10.0f, bw - 48.0f, 36.0f, 28,
-                                 C_GOLD, 1.0f, title, &slot(R_BAR_CELL0));
+        snprintf(title, sizeof(title), "%s", PSVH_T("△  Thêm vùng phụ đề", "△  Add a subtitle area"));
+    slot(R_BAR_LBL0) = make_text(d, pc, lc, eroot, bx + 28, by + 12, 448, 36, 26,
+                                 C_ACCENT, 1, title, &slot(R_BAR_CELL0), 0, 1, true);
     slot(R_BAR_LBL1) = make_text(
-        d, pc, lc, eroot, bx + 24.0f, by + 48.0f, bw - 48.0f, 30.0f, 22, C_WHITE, 1.0f,
-        PSVH_T("D-pad: di chuyển   ·   Giữ R2 + D-pad: đổi cỡ   ·   L1 / R1: đổi vùng",
-               "D-pad: move   ·   Hold R2 + D-pad: resize   ·   L1 / R1: switch region"),
+        d, pc, lc, eroot, bx + 28, by + 54, bw - 56, 32, 21, C_MUTED, 1,
+        PSVH_T("D-pad   Di chuyển       R2 + D-pad   Đổi cỡ       L1 / R1   Đổi vùng       △   Thêm       □   Xóa",
+               "D-pad   Move       R2 + D-pad   Resize       L1 / R1   Switch area       △   Add       □   Delete"),
         &slot(R_BAR_CELL1));
     slot(R_BAR_LBL2) = make_text(
-        d, pc, lc, eroot, bx + 24.0f, by + 80.0f, bw - 48.0f, 30.0f, 22, C_WHITE, 1.0f,
-        PSVH_T("△ Thêm vùng   ·   □ Xoá vùng   ·   × Lưu (Xong)   ·   ○ Huỷ",
-               "△ Add   ·   □ Delete   ·   × Save (Done)   ·   ○ Cancel"),
-        &slot(R_BAR_CELL2));
+        d, pc, lc, eroot, bx + bw - 448, by + 12, 420, 36, 22, C_WHITE, 1,
+        PSVH_T("×   Lưu vùng        ○   Hủy", "×   Save        ○   Cancel"), &slot(R_BAR_CELL2), 2, 1, true);
 
     if (s.ecount > 0) {
-        slot(R_FILL) = make_rect(d, pc, eroot, 0, 0, 10, 10, C_GREEN, 0.14f);
-        for (int i = 0; i < 4; i++) slot(R_EDGE0 + i) = make_rect(d, pc, eroot, 0, 0, 10, 10, C_GREEN, 1.0f);
-        for (int i = 0; i < 4; i++) slot(R_HANDLE0 + i) = make_rect(d, pc, eroot, 0, 0, 10, 10, C_GREEN, 1.0f);
-        slot(R_CHIP) = make_rect(d, pc, eroot, 0, 0, 300, 34, C_GREEN, 1.0f);
-        slot(R_CHIP_LBL) = make_text(d, pc, lc, eroot, 0, 0, 280.0f, 30.0f, 22, C_WHITE, 1.0f,
-                                     s.e[s.sel].name, &slot(R_CHIP_CELL));
+        memset(s_editor_boxes, 0, sizeof(s_editor_boxes));
+        slot(R_FILL) = make_rect(d, pc, eroot, 0, 0, 10, 10, C_ACCENT, 0.06f);
+        for (int i = 0; i < 4; i++) slot(R_EDGE0 + i) = make_rect(d, pc, eroot, 0, 0, 10, 10, C_ACCENT, 1.0f);
+        for (int i = 0; i < 4; i++) slot(R_HANDLE0 + i) = make_rect(d, pc, eroot, 0, 0, 10, 10, C_WHITE, 1.0f);
+        slot(R_CHIP) = make_rect(d, pc, eroot, 0, 0, 304, 34, C_ACCENT, 1.0f);
+        slot(R_CHIP_LBL) = make_text(d, pc, lc, eroot, 0, 0, 280.0f, 32.0f, 20, C_CARD, 1.0f,
+                                     s.e[s.sel].name, &slot(R_CHIP_CELL), 0, 1, true);
         place_selected(pc);
     }
     Widget_Append_Child(root, eroot);
@@ -960,10 +1006,6 @@ void psvh_tm_overlay_bind_roots(PsvhTmRoots* roots) {
     if (!roots) return;
     memset(roots, 0, sizeof(*roots));
     s_roots = roots;
-    if (!s.boot_qr_done) {
-        s.boot_qr_done = true;
-        s.qr_requested_ticks = 312; /* Show startup QR card for ~24 seconds on boot */
-    }
 }
 
 void psvh_tm_overlay_request_editor() { s.open_requested = true; }
@@ -971,22 +1013,35 @@ void psvh_tm_overlay_request_editor() { s.open_requested = true; }
 void psvh_tm_overlay_request_qr(int seconds) {
     if (seconds < 5) seconds = 5;
     if (seconds > 120) seconds = 120;
-    s.qr_requested_ticks = seconds * 13;
+    s.qr.pending = seconds;
 }
 
 bool psvh_tm_overlay_is_open() { return s.open; }
 
 bool psvh_tm_overlay_wants_home_root() {
-    return (s.qr_ticks > 0 || s.qr_requested_ticks > 0);
+    return s.qr.until || s.qr.pending;
 }
 
 void psvh_tm_overlay_destroy(MonoClass* widget_class) {
     if (!s_roots) return;
+    if (!g_psvh_ui.running()) {
+        psvh_ui([&] { psvh_tm_overlay_destroy(widget_class); });
+        return;
+    }
     remove_widget(widget_class, slot(R_DBG));
     s.dbg_built = false;
     s.dbg_sig = 0;
     destroy_sub(widget_class);
+    remove_widget(widget_class, slot(R_WELCOME));
+    s.welcome_until = 0;
+    s.welcome_shown = false;
     destroy_qr(widget_class);
+    s.qr = {};
+    s.engine_ok = false;
+    s.sub_active = false;
+    s.poll_wait = 0;
+    s.combo.reset();
+    s.open = s.open_requested = false;
     destroy_editor(widget_class);
 }
 
@@ -995,13 +1050,8 @@ bool psvh_tm_overlay_tick(MonoDomain* domain, MonoClass* widget_class, MonoClass
                           const char* ps5_ip, int web_port, bool in_game) {
     if (!s_roots) return false;
 
-    if (s.qr_requested_ticks > 0) {
-        s.qr_ticks = s.qr_requested_ticks;
-        s.qr_requested_ticks = 0;
-    }
-
     if (!root_widget) {
-        if (s.dbg_built || s.edit_built || s.sub_built || s.qr_built)
+        if (s.dbg_built || s.edit_built || s.sub_built || s.qr_built || s.welcome_shown || slot(R_WELCOME))
             psvh_tm_overlay_destroy(widget_class);
         s.open = false;
         return false;
@@ -1010,27 +1060,60 @@ bool psvh_tm_overlay_tick(MonoDomain* domain, MonoClass* widget_class, MonoClass
     PsvhPadState pad;
     bool pad_ok = psvh_pad_poll(&pad);
 
-    /* --- 1. Startup & Menu QR Code Card (works on BOTH PS5 Home Screen & In-Game!) --- */
-    if (s.qr_ticks > 0) {
-        if (pad_ok && !menu_open && !s.open && (pad.pressed & PSVH_PAD_CIRCLE)) {
-            s.qr_ticks = 0;
-            destroy_qr(widget_class);
-        } else {
-            s.qr_ticks--;
-            const char* ip = (ps5_ip && ps5_ip[0] && strcmp(ps5_ip, "Offline") != 0) ? ps5_ip : "127.0.0.1";
-            int port = (web_port > 0) ? web_port : 8386;
-            char url[96];
-            snprintf(url, sizeof(url), "http://%s:%d/#translate", ip, port);
-            int secs = (s.qr_ticks + 12) / 13;
-            if (!s.qr_built || strcmp(url, s.qr_built_url) != 0) {
+    const uint64_t now = view_time_ms();
+    const bool blocked = menu_open || s.open || s.open_requested;
+    const bool dismiss = !blocked && pad_ok && (pad.pressed & PSVH_PAD_CIRCLE);
+    int secs = s.qr.update(now, blocked, dismiss);
+    if (in_game && !s.welcome_shown) {
+        s.welcome_shown = true;
+        if (!blocked && !secs && !dismiss) {
+            s.welcome_until = now + tm_view::welcome_seconds * 1000u;
+            s.welcome_first = true;
+            psvh_ui([&] {
+                show_welcome(domain, panel_class, label_class, root_widget, ps5_ip, web_port);
+            });
+        }
+    }
+    if (slot(R_WELCOME) && (blocked || dismiss || secs || now >= s.welcome_until))
+        remove_widget(widget_class, slot(R_WELCOME));
+    /* Loading / ready messages of the engine use the same card. The menu shows
+     * them itself, and the address card is never cut short. */
+    if (blocked || secs) s.notice_new = false;
+    if (in_game && s.notice_new && !(slot(R_WELCOME) && s.welcome_first)) {
+        s.notice_new = false;
+        tm_menu::Card card;
+        if (tm_menu::notice_text(s.notice_code, s.notice_packs, s.notice_saved,
+                                 g_psvh_lang == PSVH_LANG_VI, card)) {
+            s.welcome_until = now + tm_view::welcome_seconds * 1000u;
+            s.welcome_first = false;
+            psvh_ui([&] {
+                if (slot(R_WELCOME)) remove_widget(widget_class, slot(R_WELCOME));
+                show_card(domain, panel_class, label_class, root_widget, card.title, card.text);
+            });
+        }
+    }
+    if (slot(R_WELCOME) && now < s.welcome_until) {
+        const unsigned left = (unsigned)(s.welcome_until - now);
+        const float y = tv_style::notice_y(tm_view::welcome_seconds * 1000u - left, left);
+        if (y != s.welcome_y) {
+            s.welcome_y = y;
+            psvh_ui_later([panel_class, y] { Set_Property(panel_class, slot(R_WELCOME), "Y", y); });
+        }
+    }
+    if (secs && tm_view::lan_address(ps5_ip)) {
+        char url[96];
+        snprintf(url, sizeof(url), "http://%s:%d/#translate", ps5_ip, web_port > 0 ? web_port : 8386);
+        if (!s.qr_built || strcmp(url, s.qr_built_url) != 0) {
+            psvh_ui([&] {
                 build_qr_card(domain, widget_class, panel_class, label_class, root_widget, url, secs);
-            } else if (secs != s.qr_last_sec && slot(R_QR_CNT_LBL)) {
-                char cnt[128];
-                snprintf(cnt, sizeof(cnt), "Tự ẩn sau %ds  ·  ○ Đóng  ·  L1+R1 Mở menu", secs);
+            });
+        } else if (secs != s.qr_last_sec && slot(R_QR_CNT_LBL)) {
+            char cnt[96];
+            snprintf(cnt, sizeof(cnt), PSVH_T("○  Đóng  ·  Tự ẩn sau %d giây", "○  Close  ·  Hides in %ds"), secs);
+            psvh_ui([&] {
                 Set_Property(label_class, slot(R_QR_CNT_LBL), "Text", mono_string_new(domain, cnt));
-                s.qr_last_sec = secs;
-            }
-            if (s.qr_ticks == 0) destroy_qr(widget_class);
+            });
+            s.qr_last_sec = secs;
         }
     } else if (s.qr_built) {
         destroy_qr(widget_class);
@@ -1052,11 +1135,10 @@ bool psvh_tm_overlay_tick(MonoDomain* domain, MonoClass* widget_class, MonoClass
         open_editor("menu");
     }
 
-    /* Poll engine ~3-4 times/sec when active (<300ms subtitle latency), and back off
-     * to ~1.6s when engine is stopped so normal gameplay has zero stall. */
+    // Refresh active subtitles about every 160 ms. Back off when idle or unavailable.
     if (!s.open && --s.poll_wait <= 0) {
         poll_engine();
-        s.poll_wait = !s.engine_ok ? 20 : ((s.enabled && s.sub_cfg_on) ? 4 : 10);
+        s.poll_wait = !s.engine_ok ? 20 : ((s.enabled && s.sub_cfg_on) ? (menu_open ? 5 : 2) : 10);
         if (s.engine_ok && s.editing_remote && !menu_open && s.reopen_cooldown <= 0)
             open_editor("web");
     } else if (s.open && --s.poll_wait <= 0) {
@@ -1071,23 +1153,17 @@ bool psvh_tm_overlay_tick(MonoDomain* domain, MonoClass* widget_class, MonoClass
     }
 
     /* --- 2. Update On-TV Vietnamese Subtitle Overlay --- */
-    update_sub_ui(domain, panel_class, label_class, root_widget, menu_open || s.open);
+    if (s.applied_sub_vis || (s.engine_ok && s.sub_active && s.sub_vi[0]))
+        psvh_ui_later([=] { update_sub_ui(domain, panel_class, label_class, root_widget, menu_open); });
 
-    /* --- 3. Region Editor Shortcut (L3+R3 1s) & Controls --- */
-    if (pad_ok && !s.open && !menu_open && s.engine_ok && s.reopen_cooldown <= 0) {
-        const uint32_t combo = PSVH_PAD_L3 | PSVH_PAD_R3;
-        if ((pad.held & combo) == combo) {
-            s.combo_since++;
-            if (!s.combo_fired && s.combo_since >= 20) {
-                s.combo_fired = true;
-                open_editor("L3+R3");
-            }
-        } else {
-            s.combo_since = 0;
-            s.combo_fired = false;
-        }
+    /* --- 3. Region Editor Shortcut (user-defined, off by default) & Controls --- */
+    if (!pad_ok || menu_open || !s.engine_ok) {
+        s.combo.reset();
+    } else if (!s.open && s.reopen_cooldown <= 0) {
+        uint32_t combo = psvh_pad_parse_combo(g_config.edit_combo);
+        if (combo == psvh_pad_parse_combo(g_config.cheat_combo)) combo = 0; /* the menu wins */
+        if (s.combo.update(pad.held, combo, g_config.edit_hold_ms, now)) open_editor(g_config.edit_combo);
     }
-
     if (s.open) {
         if (s.dbg_built) {
             remove_widget(widget_class, slot(R_DBG));
@@ -1096,7 +1172,8 @@ bool psvh_tm_overlay_tick(MonoDomain* domain, MonoClass* widget_class, MonoClass
         if (!s.edit_built) build_editor(domain, widget_class, panel_class, label_class, root_widget);
         if (!pad_ok || menu_open) return true;
         if (s.wait_release) {
-            if ((pad.held & (PSVH_PAD_CROSS | PSVH_PAD_CIRCLE)) == 0) s.wait_release = false;
+            /* The shortcut itself must not move, add or delete a region. */
+            if ((pad.held & psvh::kComboButtons) == 0) s.wait_release = false;
             return true;
         }
 
@@ -1150,7 +1227,7 @@ bool psvh_tm_overlay_tick(MonoDomain* domain, MonoClass* widget_class, MonoClass
             if (pad.held & PSVH_PAD_R2) { r.w += dx; r.h += dy; }
             else { r.x += dx; r.y += dy; }
             clamp(r);
-            place_selected(panel_class);
+            psvh_ui_later([panel_class] { place_selected(panel_class); });
         } else {
             s.hold_ticks = 0;
         }
@@ -1167,8 +1244,10 @@ bool psvh_tm_overlay_tick(MonoDomain* domain, MonoClass* widget_class, MonoClass
             s.dbg_sig = 0;
         }
     } else if (!s.dbg_built || sig != s.dbg_sig) {
-        remove_widget(widget_class, slot(R_DBG));
-        build_debug(domain, panel_class, label_class, root_widget);
+        psvh_ui([&] {
+            remove_widget(widget_class, slot(R_DBG));
+            build_debug(domain, panel_class, label_class, root_widget);
+        });
         s.dbg_built = slot(R_DBG) != nullptr;
         s.dbg_sig = sig;
     }

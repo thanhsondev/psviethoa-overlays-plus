@@ -1,16 +1,13 @@
-/* Thuyet Minh: Fast Zero-Delay Vietnamese TTS on ONNX Runtime + PS5 sceAudioOut.
- *
- * 3 Single-Pass / 2-Step Zero-Delay Engines (VieNeu Nano removed):
- *   1. Kokoro-Vietnamese-Lite (12.76 MB .ort, 24 kHz, 1-pass ~130-400 ms, 2 studio voices)
- *   2. Trà Đá TTS 10M         (38.2 MB .ort,  24 kHz, 2-step ~80-180 ms, 11 voices incl. Southern VN)
- *   3. Piper VITS Vietnamese  (77.8 MB .ort,  22.05 kHz, 1-pass ~380 ms, 6 voices incl. Yến Nhi South)
- *
- * Audio output resamples cleanly (22050/24000 Hz -> 48000 Hz stereo S16) and streams
- * over 127.0.0.1:8391 to SceShellUI's HDMI audio bridge (mixes cleanly over any game).
- *
+/* Vietnamese TTS on ONNX Runtime and PS5 audio.
+ * Kokoro, Trà Đá and VieNeu use 24 kHz. Piper uses 22.05 kHz.
+ * The player resamples to 48 kHz stereo S16.
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "tm_tts.h"
+#include "tm_thread.h"
+#include "tm_speech.hpp"
+#include "tm_voice.hpp"
+#include <cerrno>
 #include "tm_service.h"
 
 #include <onnxruntime_cxx_api.h>
@@ -22,6 +19,7 @@
 #include <pthread.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
@@ -37,8 +35,10 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -104,11 +104,19 @@ struct Voice {
   float style[kStyleElems] = {};
 };
 
+int64_t audio_us() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+}
+
 struct SpeechJob {
   std::string text;
   std::string voice;
   float speed;
   int volume;
+  int64_t queued_us;
+  bool live;
 };
 
 /* ----------------------------------------------------------- sceAudioOut */
@@ -272,9 +280,10 @@ struct AudioOut {
     return false;
   }
 
-  void play_mono(const float* wav, size_t n, int src_sr, int volume, std::atomic<bool>& abort_flag) {
+  void play_mono(const float* wav, size_t n, int src_sr,
+                 const std::atomic<uint32_t>& generation, uint32_t expected) {
+    auto active = [&]() { return generation.load() == expected; };
     if (!n || src_sr < 8000) return;
-    float gain = std::max(0.0f, std::min((float)volume / 100.0f, 1.5f)) * 32767.0f;
     std::vector<int16_t> chunk(kAudioGrain * 2);
     const double step = (double)src_sr / (double)kOutRate;
     size_t total_out = (size_t)std::llround((double)n * (double)kOutRate / (double)src_sr);
@@ -288,7 +297,7 @@ struct AudioOut {
         size_t s1 = (s0 + 1 < n) ? (s0 + 1) : s0;
         float frac = (float)(src_pos - (double)s0);
         float v = wav[s0] * (1.0f - frac) + wav[s1] * frac;
-        int32_t s16 = (int32_t)std::lround(v * gain);
+        int32_t s16 = (int32_t)std::lround(v * 32767.0f);
         if (s16 > 32767) s16 = 32767;
         if (s16 < -32768) s16 = -32768;
         chunk[i * 2]     = (int16_t)s16;
@@ -306,9 +315,15 @@ struct AudioOut {
       a.sin_port = htons(8391);
       a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       if (connect(bfd, (struct sockaddr*)&a, sizeof a) == 0) {
-        tm_log("TTS audio: streaming %zu stereo frames (%dHz->48k) via SceShellUI bridge", total_out, src_sr);
+        timeval timeout{1, 0};
+        setsockopt(bfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+        setsockopt(bfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+        const int64_t start = audio_us();
         size_t pos = 0;
-        while (pos < total_out && !abort_flag.load()) {
+        while (pos < total_out && active()) {
+          auto wait = tm_speech::wait_us(pos, audio_us() - start);
+          if (wait > 0) usleep((useconds_t)wait);
+          if (!active()) break;
           size_t count = std::min((size_t)kAudioGrain, total_out - pos);
           fill_grain(pos, count);
           const char* p = reinterpret_cast<const char*>(chunk.data());
@@ -316,12 +331,22 @@ struct AudioOut {
           bool ok = true;
           while (rem) {
             ssize_t w = send(bfd, p, rem, 0);
+            if (w < 0 && errno == EINTR) continue;
             if (w <= 0) { ok = false; break; }
             p += w;
             rem -= (size_t)w;
           }
-          if (!ok) break;
+          if (!ok) {
+            tm_log("TTS audio: bridge stopped at frame %zu / %zu", pos, total_out);
+            break;
+          }
           pos += count;
+        }
+        // A completed send alone does not mean the bridge played the last block.
+        if (active() && pos == total_out) {
+          shutdown(bfd, SHUT_WR);
+          char end;
+          while (recv(bfd, &end, 1, 0) < 0 && errno == EINTR) {}
         }
         ::close(bfd);
         return;
@@ -332,13 +357,13 @@ struct AudioOut {
     /* Fallback: local sceAudioOut if SceShellUI bridge is unavailable */
     if (!ensure_open()) return;
     size_t pos = 0;
-    while (pos < total_out && !abort_flag.load()) {
+    while (pos < total_out && active()) {
       size_t count = std::min((size_t)kAudioGrain, total_out - pos);
       fill_grain(pos, count);
       output(handle, chunk.data());
       pos += count;
     }
-    if (!abort_flag.load()) {
+    if (active()) {
       memset(chunk.data(), 0, chunk.size() * sizeof(int16_t));
       output(handle, chunk.data());
     }
@@ -347,298 +372,7 @@ struct AudioOut {
 
 /* --------------------------------------------------- Vietnamese text utils */
 
-unsigned next_utf8(const std::string& s, size_t& i) {
-  unsigned char c = (unsigned char)s[i];
-  int n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
-  unsigned cp = n == 1 ? c : n == 2 ? (c & 0x1F) : n == 3 ? (c & 0x0F) : (c & 0x07);
-  for (int k = 1; k < n && i + k < s.size(); k++)
-    cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3F);
-  i += (size_t)n;
-  return cp;
-}
-
-void append_utf8(std::string& o, unsigned cp) {
-  if (cp < 0x80) o += (char)cp;
-  else if (cp < 0x800) {
-    o += (char)(0xC0 | (cp >> 6));
-    o += (char)(0x80 | (cp & 0x3F));
-  } else if (cp < 0x10000) {
-    o += (char)(0xE0 | (cp >> 12));
-    o += (char)(0x80 | ((cp >> 6) & 0x3F));
-    o += (char)(0x80 | (cp & 0x3F));
-  } else {
-    o += (char)(0xF0 | (cp >> 18));
-    o += (char)(0x80 | ((cp >> 12) & 0x3F));
-    o += (char)(0x80 | ((cp >> 6) & 0x3F));
-    o += (char)(0x80 | (cp & 0x3F));
-  }
-}
-
-unsigned vi_tolower_cp(unsigned cp) {
-  if (cp >= 'A' && cp <= 'Z') return cp + 32;
-  if (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7) return cp + 32;
-  if (cp == 0x102) return 0x103; /* Ă -> ă */
-  if (cp == 0x110) return 0x111; /* Đ -> đ */
-  if (cp == 0x128) return 0x129; /* Ĩ -> ĩ */
-  if (cp == 0x168) return 0x169; /* Ũ -> ũ */
-  if (cp == 0x1A0) return 0x1A1; /* Ơ -> ơ */
-  if (cp == 0x1AF) return 0x1B0; /* Ư -> ư */
-  if (cp >= 0x1EA0 && cp <= 0x1EF8 && (cp & 1) == 0) return cp + 1; /* Ạ..Ỹ */
-  return cp;
-}
-
-bool is_word_cp(unsigned cp) {
-  if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) return true;
-  if (cp >= 0xC0 && cp <= 0x1EFF) return true;
-  return false;
-}
-
-std::string vi_number_group(int n, bool full_hundred) {
-  static const char* kD[] = {"không", "một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín"};
-  int h = n / 100, t = (n / 10) % 10, u = n % 10;
-  std::string o;
-  if (h > 0 || full_hundred) {
-    o += kD[h];
-    o += " trăm";
-  }
-  if (t > 1) {
-    if (!o.empty()) o += ' ';
-    o += kD[t];
-    o += " mươi";
-    if (u == 1) o += " mốt";
-    else if (u == 5) o += " lăm";
-    else if (u > 0) { o += ' '; o += kD[u]; }
-  } else if (t == 1) {
-    if (!o.empty()) o += ' ';
-    o += "mười";
-    if (u == 5) o += " lăm";
-    else if (u > 0) { o += ' '; o += kD[u]; }
-  } else {
-    if (u > 0) {
-      if (!o.empty()) o += " lẻ ";
-      o += kD[u];
-    } else if (o.empty()) {
-      o = "không";
-    }
-  }
-  return o;
-}
-
-std::string vi_number(long long v) {
-  if (v == 0) return "không";
-  std::string o;
-  if (v < 0) { o = "âm "; v = -v; }
-  long long bil = v / 1000000000LL;
-  long long mil = (v / 1000000LL) % 1000;
-  long long tho = (v / 1000LL) % 1000;
-  long long rem = v % 1000;
-  bool started = false;
-  if (bil > 0) { o += vi_number_group((int)(bil % 1000), false) + " tỷ"; started = true; }
-  if (mil > 0) { if (started) o += ' '; o += vi_number_group((int)mil, started) + " triệu"; started = true; }
-  if (tho > 0) { if (started) o += ' '; o += vi_number_group((int)tho, started) + " nghìn"; started = true; }
-  if (rem > 0) { if (started) o += ' '; o += vi_number_group((int)rem, started); }
-  return o;
-}
-
-/* Chunking modes:
- *  0 = unbroken <=240B (Kokoro & Trà Đá: 1-pass ~120-400 ms, 0.00s gap at '.')
- *  1 = short sentence split (Piper VITS: PSTranslate Pieces(90))
- *  2 = balanced phrase streaming (VieNeu Nano "tạo tới đâu đọc tới đó":
- *      ~5-7 word phrases -> ~0.7s first-word start, next phrase finishes while playing!) */
-std::vector<std::string> normalize_and_chunk(const std::string& raw, int chunk_mode) {
-  std::string norm;
-  norm.reserve(raw.size() * 2);
-  for (size_t i = 0; i < raw.size();) {
-    unsigned char c = (unsigned char)raw[i];
-    if (c >= '0' && c <= '9') {
-      long long val = 0;
-      size_t j = i;
-      while (j < raw.size() && ((raw[j] >= '0' && raw[j] <= '9') ||
-             ((raw[j] == ',' || raw[j] == '.') && j + 1 < raw.size() && raw[j+1] >= '0' && raw[j+1] <= '9'))) {
-        if (raw[j] >= '0' && raw[j] <= '9') {
-          if (val < 100000000000LL) val = val * 10 + (raw[j] - '0');
-        }
-        j++;
-      }
-      if (!norm.empty() && norm.back() != ' ') norm += ' ';
-      norm += vi_number(val);
-      norm += ' ';
-      i = j;
-      continue;
-    }
-    if (c == '%') { norm += " phần trăm "; i++; continue; }
-    if (c == '$') { norm += " đô la "; i++; continue; }
-    if (c == '&') { norm += " và "; i++; continue; }
-    if (c == '\n' || c == '\r') { norm += ' '; i++; continue; }
-    if (c == ';' || c == ':') { norm += ", "; i++; continue; }
-    if (c == '-' && !norm.empty() && norm.back() != ' ' && i + 1 < raw.size() && raw[i + 1] != ' ') {
-      i++;
-      continue;
-    }
-    unsigned cp = next_utf8(raw, i);
-    append_utf8(norm, vi_tolower_cp(cp));
-  }
-
-  std::vector<std::string> chunks;
-  if (chunk_mode == 2) {
-    /* VieNeu Nano balanced phrase streaming ("tạo tới đâu đọc tới đó"):
-     * split into 5..8 word phrases so Phrase 1 starts speaking in ~0.7s while
-     * Phrase 2 synthesizes in parallel before Phrase 1 finishes! */
-    std::string cur;
-    int words = 0;
-    size_t i = 0;
-    while (i < norm.size()) {
-      while (i < norm.size() && norm[i] == ' ') i++;
-      if (i >= norm.size()) break;
-      size_t j = i;
-      while (j < norm.size() && norm[j] != ' ') j++;
-      std::string tok = norm.substr(i, j - i);
-      i = j;
-      if (!cur.empty()) cur += ' ';
-      cur += tok;
-      words++;
-      char last = tok.back();
-      bool hard = (last == '.' || last == '!' || last == '?' || last == ';');
-      bool soft = (last == ',');
-      if ((hard && words >= 3) || (soft && words >= 4) || words >= 7) {
-        chunks.push_back(cur);
-        cur.clear();
-        words = 0;
-      }
-    }
-    if (!cur.empty()) chunks.push_back(cur);
-    if (chunks.size() >= 2 && words > 0 && words <= 2) {
-      chunks[chunks.size() - 2] += ' ';
-      chunks[chunks.size() - 2] += chunks.back();
-      chunks.pop_back();
-    }
-    return chunks;
-  }
-
-  if (chunk_mode == 1) {
-    if (norm.size() <= 75) {
-      if (!norm.empty()) chunks.push_back(norm);
-      return chunks;
-    }
-    std::string cur;
-    size_t i = 0;
-    while (i < norm.size()) {
-      while (i < norm.size() && norm[i] == ' ') i++;
-      if (i >= norm.size()) break;
-      size_t j = i;
-      while (j < norm.size() && norm[j] != ' ') j++;
-      std::string tok = norm.substr(i, j - i);
-      i = j;
-      if (!cur.empty() && cur.size() + tok.size() + 1 > 95) {
-        chunks.push_back(cur);
-        cur.clear();
-      }
-      if (!cur.empty()) cur += ' ';
-      cur += tok;
-      char last = tok.back();
-      if (((last == '.' || last == '!' || last == '?' || last == ';') && cur.size() >= 18) ||
-          (last == ',' && cur.size() >= 48)) {
-        chunks.push_back(cur);
-        cur.clear();
-      }
-    }
-    if (!cur.empty()) chunks.push_back(cur);
-    if (chunks.size() >= 2 && chunks.back().size() < 16) {
-      chunks[chunks.size() - 2] += ' ';
-      chunks[chunks.size() - 2] += chunks.back();
-      chunks.pop_back();
-    }
-    return chunks;
-  }
-
-  /* Kokoro & Trà Đá: keep every normal game subtitle (<= 240 bytes) in 1 single
-   * continuous chunk -> 0.00s gap at '.', blazing fast (~100-400 ms on PS5). */
-  if (norm.size() <= 240) {
-    if (!norm.empty()) chunks.push_back(norm);
-    return chunks;
-  }
-  std::string cur;
-  size_t i = 0;
-  while (i < norm.size()) {
-    while (i < norm.size() && norm[i] == ' ') i++;
-    if (i >= norm.size()) break;
-    size_t j = i;
-    while (j < norm.size() && norm[j] != ' ') j++;
-    std::string tok = norm.substr(i, j - i);
-    i = j;
-    if (!cur.empty() && cur.size() + tok.size() + 1 > 220) {
-      chunks.push_back(cur);
-      cur.clear();
-    }
-    if (!cur.empty()) cur += ' ';
-    cur += tok;
-    char last = tok.back();
-    if ((last == '.' || last == '!' || last == '?') && cur.size() >= 110) {
-      chunks.push_back(cur);
-      cur.clear();
-    }
-  }
-  if (!cur.empty()) chunks.push_back(cur);
-  if (chunks.size() >= 2 && chunks.back().size() < 28) {
-    chunks[chunks.size() - 2] += ' ';
-    chunks[chunks.size() - 2] += chunks.back();
-    chunks.pop_back();
-  }
-  return chunks;
-}
-
-/* Exact 1:1 port of PSTranslate.Core.Speech.TimeStretcher (WSOLA, 40 ms Hann
- * window, 20 ms hop, +/-12 ms cross-correlation search). */
-std::vector<float> pstranslate_time_stretch(const std::vector<float>& in, float rate, int sr = kSampleRate) {
-  double r = std::max(0.5, std::min((double)rate, 4.0));
-  if (in.empty() || std::fabs(r - 1.0) < 0.01) return in;
-
-  const int frame = std::max(256, sr / 25) & ~1;
-  const int hop = frame / 2;
-  const int tol = sr * 12 / 1000;
-
-  std::vector<float> win(frame);
-  for (int i = 0; i < frame; i++)
-    win[i] = (float)(0.5 - 0.5 * std::cos(6.283185307179586 * (double)i / (double)frame));
-
-  std::vector<float> buf = in;
-  buf.resize(in.size() + (size_t)(frame + tol), 0.0f);
-  const long long N = (long long)buf.size();
-
-  std::vector<float> tail(hop, 0.0f);
-  std::vector<float> out;
-  out.reserve((size_t)((double)in.size() / r) + (size_t)frame);
-
-  double analysis = 0.0;
-  long long prev_start = -1;
-  while ((long long)std::llround(analysis) + frame <= N) {
-    long long target = (long long)std::llround(analysis);
-    long long best = target;
-    if (prev_start >= 0) {
-      long long ref = prev_start + hop;
-      long long lo = std::max(0LL, target - tol);
-      long long hi = std::min(N - frame, target + tol);
-      if (ref + frame > N || lo > hi) break;
-      double best_corr = -1e300;
-      const float* ref_p = buf.data() + ref;
-      for (long long cand = lo; cand <= hi; cand++) {
-        const float* cp = buf.data() + cand;
-        double corr = 0.0;
-        for (int i = 0; i < frame; i += 2) corr += (double)cp[i] * (double)ref_p[i];
-        if (corr > best_corr) { best_corr = corr; best = cand; }
-      }
-    } else if (best + frame > N) {
-      break;
-    }
-    const float* bp = buf.data() + best;
-    for (int j = 0; j < hop; j++) out.push_back(tail[j] + bp[j] * win[j]);
-    for (int k = 0; k < hop; k++) tail[k] = bp[hop + k] * win[hop + k];
-    prev_start = best;
-    analysis += (double)hop * r;
-  }
-  out.insert(out.end(), tail.begin(), tail.end());
-  return out;
-}
+using namespace tm_voice;
 
 /* ------------------------------------------- Trà Đá 10M helpers (ISTFT + G2P) */
 
@@ -890,6 +624,18 @@ struct TtsState {
   std::vector<Voice> voices;
   int default_voice = 0;
 
+  /* Only the engine of the voice in use stays in memory: all four together
+   * take over 500 MB, which starves the game and SceShellUI. The sessions
+   * and lexicons below belong to the worker thread after tm_tts_init(). */
+  std::string dir;
+  int threads = 1;
+  int loaded_engine = -1;
+  std::atomic<bool> loading{false};
+  unsigned failed_engines = 0;
+  std::string prepare_voice; /* q_mu */
+  bool prepare = false;      /* q_mu */
+  bool release = false;      /* q_mu */
+
   AudioOut audio;
   std::mutex mu;
   pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
@@ -901,17 +647,16 @@ struct TtsState {
     int sample_rate;
     int volume;
     uint32_t gen;
+    int64_t first_queued_us;
   };
-  pthread_cond_t p_cv = PTHREAD_COND_INITIALIZER;
-  pthread_mutex_t p_mu = PTHREAD_MUTEX_INITIALIZER;
-  std::deque<PlayItem> play_q;
-  std::atomic<uint32_t> play_gen{1};
+  tm_speech::Playback<PlayItem> playback;
 
   std::atomic<bool> abort_flag{false};
   std::atomic<bool> speaking{false};
-  std::atomic<bool> playing{false};
+  std::atomic<bool> processing{false};
   bool worker_started = false;
-  bool ready = false;
+  std::atomic<bool> ready{false};
+  std::atomic<unsigned> overflow{0};
   char status[256] = "chưa nạp bộ giọng TTS";
   uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
 
@@ -970,7 +715,8 @@ struct TtsState {
     std::vector<int64_t> ids;
     ids.reserve(ipa.size() + 4);
     ids.push_back(0);
-    for (size_t k = 0; k < ipa.size() && ids.size() < 510;) {
+    for (size_t k = 0; k < ipa.size();) {
+      if (ids.size() >= 510) throw SplitChunk{};
       size_t s0 = k;
       next_utf8(ipa, k);
       std::string sym = ipa.substr(s0, k - s0);
@@ -1129,7 +875,7 @@ struct TtsState {
     int64_t T = 0;
     for (int d : dur) T += d;
     if (T < 2) return {};
-    if (T > 450) T = 450; /* cap at 18s */
+    if (T > 450) throw SplitChunk{};
 
     /* Repeat h [256, N] along axis 2 -> cond [256, T] */
     std::vector<float> cond((size_t)kTradaEncDim * (size_t)T);
@@ -1220,18 +966,16 @@ struct TtsState {
   std::vector<float> synthesize_piper_chunk(const std::string& chunk, const Voice& v, float speed) {
     if (!s_piper) return {};
     std::string ipa;
-    int letters = 0;
     size_t i = 0;
     while (i < chunk.size()) {
       unsigned cp = next_utf8(chunk, i);
       if (is_word_cp(cp)) {
         std::string w;
         append_utf8(w, cp);
-        letters++;
         while (i < chunk.size()) {
           size_t save = i;
           unsigned nc = next_utf8(chunk, i);
-          if (is_word_cp(nc)) { append_utf8(w, nc); letters++; }
+          if (is_word_cp(nc)) { append_utf8(w, nc); }
           else { i = save; break; }
         }
         if (!ipa.empty() && ipa.back() != ' ') ipa += ' ';
@@ -1303,8 +1047,6 @@ struct TtsState {
     if (!n) return {};
 
     const int sr = 22050;
-    size_t max_cnt = (size_t)((1.0 + std::max(1, letters) * 0.12 / std::max(0.5f, native_spd)) * sr);
-    if (n > max_cnt) n = max_cnt;
     size_t a = 0, b = n;
     while (a < b && std::fabs(raw[a]) < 0.003f) a++;
     while (b > a && std::fabs(raw[b - 1]) < 0.003f) b--;
@@ -1442,7 +1184,8 @@ struct TtsState {
     float log_s = dp_outs[0].GetTensorData<float>()[0];
 
     float req_spd = std::max(0.5f, std::min(speed, 2.5f));
-    float secs = std::min(std::exp(log_s) + 0.05f, kMaxChunkSec);
+    float secs = std::exp(log_s) + 0.05f;
+    if (secs > kMaxChunkSec) throw SplitChunk{};
     int64_t T = std::max((int64_t)kMinFrames, (int64_t)std::lround(secs * kFlowFps));
 
     std::vector<float> x((size_t)kLatentCh * (size_t)T);
@@ -1546,97 +1289,128 @@ TtsState& st() {
   return s;
 }
 
+bool ensure_engine(TtsState& s, int engine);
+void unload_engine(TtsState& s);
+
 void* player_main(void*) {
   TtsState& s = st();
   while (true) {
-    TtsState::PlayItem item;
-    pthread_mutex_lock(&s.p_mu);
-    while (s.play_q.empty()) {
-      s.playing.store(false);
-      pthread_cond_wait(&s.p_cv, &s.p_mu);
-    }
-    item = std::move(s.play_q.front());
-    s.play_q.pop_front();
-    s.playing.store(true);
-    pthread_mutex_unlock(&s.p_mu);
-    if (item.gen != s.play_gen.load()) continue;
-    s.audio.play_mono(item.wav.data(), item.wav.size(), item.sample_rate, item.volume, s.abort_flag);
+    auto item = s.playback.take(audio_us);
+    if (item.gen != s.playback.generation.load()) continue;
+    const auto level = tm_voice::set_loudness(item.wav, item.sample_rate, item.volume);
+    s.audio.play_mono(item.wav.data(), item.wav.size(), item.sample_rate,
+                      s.playback.generation, item.gen);
+    tm_log("TTS level %.2f -> %.2f at %d%%", level.before, level.after, item.volume);
   }
   return nullptr;
 }
 
 void* worker_main(void*) {
+  tm_thread_background();
   TtsState& s = st();
+  tm_speech::ClipCache cache;
   while (true) {
     SpeechJob job;
     uint32_t my_gen = 0;
     pthread_mutex_lock(&s.q_mu);
     while (s.queue.empty()) {
-      s.speaking.store(false);
+      s.processing.store(false);
+      if (s.release || s.prepare) {
+        const bool load = s.prepare;
+        const std::string id = s.prepare_voice;
+        s.release = s.prepare = false;
+        pthread_mutex_unlock(&s.q_mu);
+        const Voice* want = load ? s.find_voice(id) : nullptr;
+        if (want) {
+          s.failed_engines = 0;
+          s.loading = true;
+          ensure_engine(s, want->engine);
+          s.loading = false;
+        } else {
+          cache = {};
+          unload_engine(s);
+        }
+        pthread_mutex_lock(&s.q_mu);
+        continue;
+      }
       pthread_cond_wait(&s.cv, &s.q_mu);
     }
+    s.processing.store(true);
     job = std::move(s.queue.front());
     s.queue.pop_front();
-    int waiting = (int)s.queue.size();
     s.abort_flag.store(false);
-    my_gen = s.play_gen.load();
-    s.speaking.store(true);
+    my_gen = s.playback.generation.load();
     pthread_mutex_unlock(&s.q_mu);
 
     float eff_speed = job.speed;
-    if (waiting >= 3) eff_speed = std::min(2.5f, eff_speed * 1.50f);
-    else if (waiting >= 1) eff_speed = std::min(2.5f, eff_speed * 1.25f);
-
     const Voice* v = s.find_voice(job.voice);
-    if (!v) continue;
+    if (!v || !ensure_engine(s, v->engine)) continue;
     int cmode = (v->engine == ENG_VIENEU) ? 2 : (v->engine == ENG_PIPER ? 1 : 0);
     auto chunks = normalize_and_chunk(job.text, cmode);
-    tm_log("TTS job [%s] %zu chunks (spd=%.2f q=%d): %s",
-           v->id.c_str(), chunks.size(), eff_speed, waiting, job.text.c_str());
-    for (size_t ci = 0; ci < chunks.size(); ci++) {
+    for (size_t ci = 0; ci < chunks.size();) {
+      // Synthesize at most one chunk ahead of playback. Keep pending lines as
+      // text so catch-up speed reflects actual playback, not ORT throughput.
+      if (!s.playback.wait_for_slot(my_gen)) break;
+      if (ci == 0 && job.live) {
+        pthread_mutex_lock(&s.q_mu);
+        eff_speed = tm_speech::live_speed(job.speed, s.queue.size(),
+                                          (audio_us() - job.queued_us) / 1000.0);
+        pthread_mutex_unlock(&s.q_mu);
+      }
       const std::string& ch = chunks[ci];
-      if (s.abort_flag.load() || my_gen != s.play_gen.load()) break;
+      s.speaking.store(true);
       try {
         struct timespec ts0{}, ts1{};
         clock_gettime(CLOCK_MONOTONIC, &ts0);
         std::vector<float> wav;
-        int sr = kSampleRate;
-        const char* eng_tag = "Kokoro";
-        if (v->engine == ENG_KOKORO) {
-          sr = kSampleRate;
+        const int sr = v->engine == ENG_PIPER ? 22050 : kSampleRate;
+        const bool final = ci + 1 == chunks.size();
+        const bool cached = cache.find(v->id, ch, eff_speed, final, wav);
+        const char* eng_tag;
+        if (cached) {
+          eng_tag = "cache";
+        } else if (v->engine == ENG_KOKORO) {
           eng_tag = "Kokoro";
           wav = s.synthesize_kokoro_chunk(ch, *v, eff_speed);
         } else if (v->engine == ENG_TRADA) {
-          sr = kSampleRate;
           eng_tag = "TraDa";
           wav = s.synthesize_trada_chunk(ch, *v, eff_speed);
         } else if (v->engine == ENG_VIENEU) {
-          sr = kSampleRate;
           eng_tag = "VieNeu";
-          wav = s.synthesize_vieneu_chunk(ch, *v, eff_speed, ci + 1 == chunks.size());
+          wav = s.synthesize_vieneu_chunk(ch, *v, eff_speed, final);
         } else {
-          sr = 22050;
           eng_tag = "Piper";
           wav = s.synthesize_piper_chunk(ch, *v, eff_speed);
         }
         clock_gettime(CLOCK_MONOTONIC, &ts1);
         double synth_ms = (ts1.tv_sec - ts0.tv_sec) * 1000.0 + (ts1.tv_nsec - ts0.tv_nsec) / 1e6;
-        float peak = 0.0f;
-        for (float f : wav) peak = std::max(peak, std::fabs(f));
-        tm_log("TTS synth [%s]: %.0f ms -> %zu samples (%.2fs @ %dHz) peak=%.3f | %s",
-               eng_tag, synth_ms, wav.size(),
-               (double)wav.size() / (double)sr, sr, peak, ch.c_str());
-        if (!wav.empty() && !s.abort_flag.load() && my_gen == s.play_gen.load()) {
-          pthread_mutex_lock(&s.p_mu);
-          s.play_q.push_back(TtsState::PlayItem{std::move(wav), sr, job.volume, my_gen});
-          pthread_cond_signal(&s.p_cv);
-          pthread_mutex_unlock(&s.p_mu);
+        s.speaking.store(false);
+        if (!wav.empty()) {
+          if (!cached) cache.remember(v->id, ch, eff_speed, final, wav);
+          s.playback.publish({std::move(wav), sr, job.volume, my_gen, ci ? 0 : job.queued_us});
+        } else if (my_gen == s.playback.generation.load()) {
+          tm_log("TTS: empty chunk %zu/%zu", ci + 1, chunks.size());
+        }
+        if (ci == 0) tm_log("TTS [%s] first chunk %.0f ms, %.2fx, %zu chunks",
+                            eng_tag, synth_ms, eff_speed, chunks.size());
+      } catch (const SplitChunk&) {
+        size_t split = split_point(ch);
+        if (split) {
+          auto rest = ch.substr(split + (ch[split] == ' '));
+          chunks[ci].resize(split);
+          chunks.insert(chunks.begin() + ci + 1, std::move(rest));
+          s.speaking.store(false);
+          continue;  // retry the smaller first half
+        } else {
+          tm_log("TTS: invalid single-token model duration");
         }
       } catch (const std::exception& e) {
         tm_log("TTS synth err: %s", e.what());
       } catch (...) {
         tm_log("TTS synth err (unknown)");
       }
+      s.speaking.store(false);
+      ++ci;
     }
   }
   return nullptr;
@@ -1775,6 +1549,103 @@ bool load_lexicon_map(std::unordered_map<std::string, std::string>& dst, const s
   return !dst.empty();
 }
 
+void unload_engine(TtsState& s) {
+  if (s.loaded_engine < 0) return;
+  s.s_kokoro.reset();
+  s.s_trada_enc.reset();
+  s.s_trada_cfm.reset();
+  s.s_trada_dec.reset();
+  s.s_piper.reset();
+  s.s_vn_text.reset();
+  s.s_vn_dur.reset();
+  s.s_vn_ve.reset();
+  s.s_vn_dec.reset();
+  /* Assign rather than clear(): clear() keeps the hash buckets allocated. */
+  s.kokoro_lex = {};
+  s.piper_lex = {};
+  s.vn_lex = {};
+  s.null_ctx = {};
+  s.loaded_engine = -1;
+}
+
+/* Worker thread only. A failed engine is not retried for every subtitle. */
+bool ensure_engine(TtsState& s, int engine) {
+  if (s.loaded_engine == engine) return true;
+  if (s.failed_engines & (1u << engine)) return false;
+  unload_engine(s);
+  s.loaded_engine = engine; /* lets unload_engine() clean up a partial load */
+  const std::string& d = s.dir;
+  const char* name = "";
+  const int64_t t0 = audio_us();
+  try {
+    Ort::SessionOptions so;
+    if (s.threads > 1) {
+      so.DisablePerSessionThreads();
+    } else {
+      so.SetIntraOpNumThreads(1);
+      so.SetInterOpNumThreads(1);
+    }
+    so.AddConfigEntry("session.load_model_format", "ORT");
+    so.AddConfigEntry("session.intra_op.allow_spinning", "0");
+    /* Every sentence has another length, so the arena would keep growing. */
+    so.DisableCpuMemArena();
+    so.DisableMemPattern();
+    auto open = [&](const char* file) {
+      return std::make_unique<Ort::Session>(*s.env, (d + "/" + file).c_str(), so);
+    };
+    auto need = [](bool ok) {
+      if (!ok) throw std::runtime_error("thiếu từ điển phát âm");
+    };
+    if (engine == ENG_KOKORO) {
+      name = "Kokoro";
+      need(load_kokoro_vocab(s, d + "/kokoro_vocab.txt") &&
+           load_lexicon_map(s.kokoro_lex, d + "/kokoro_vi_g2p.tsv"));
+      s.s_kokoro = open("kokoro_vi_lite.ort");
+    } else if (engine == ENG_TRADA) {
+      name = "Trà Đá";
+      s.s_trada_enc = open("trada_enc.ort");
+      s.s_trada_cfm = open("trada_cfm2.ort");
+      s.s_trada_dec = open("trada_dec.ort");
+      s.istft.init();
+    } else if (engine == ENG_PIPER) {
+      name = "Piper";
+      need(load_piper_tokens(s, d + "/piper_tokens.txt") &&
+           load_lexicon_map(s.piper_lex, d + "/vi_piper_g2p.tsv"));
+      s.s_piper = open("piper_csa.ort");
+    } else {
+      name = "VieNeu";
+      for (const auto& e : kVieNeuVocab) s.vn_vocab[e.sym] = e.id;
+      need(load_lexicon_map(s.vn_lex, d + "/vi_g2p.tsv"));
+      s.s_vn_text = open("text_encoder.ort");
+      s.s_vn_dur = open("duration_predictor.ort");
+      s.s_vn_ve = open("vector_estimator.ort");
+      s.s_vn_dec = open("codec_decoder.ort");
+      Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+      int64_t null_ids[2] = {1, 2};
+      const int64_t ids_shape[2] = {1, 2};
+      const int64_t style_shape[3] = {1, kStyleTokens, kStyleDim};
+      Ort::Value vals[2] = {
+          Ort::Value::CreateTensor<int64_t>(mem, null_ids, 2, ids_shape, 2),
+          Ort::Value::CreateTensor<float>(mem, s.null_style, kStyleElems, style_shape, 3),
+      };
+      const char* in_n[] = {"ids", "style"};
+      const char* out_n[] = {"ctx"};
+      auto out = s.s_vn_text->Run(Ort::RunOptions{nullptr}, in_n, vals, 2, out_n, 1);
+      const float* p = out[0].GetTensorData<float>();
+      s.null_ctx.assign(p, p + 2 * kStyleDim);
+    }
+    tm_log("TTS: nạp %s xong trong %.0f ms", name, (audio_us() - t0) / 1000.0);
+    return true;
+  } catch (const std::exception& e) {
+    tm_log("TTS: nạp %s lỗi: %s", name, e.what());
+  } catch (...) {
+    tm_log("TTS: nạp %s lỗi (không rõ)", name);
+  }
+  unload_engine(s);
+  s.failed_engines |= 1u << engine;
+  return false;
+}
+
 }  // namespace
 
 struct CustomThreadArg {
@@ -1787,6 +1658,7 @@ static void* custom_ort_thread_trampoline(void* p) {
   OrtThreadWorkerFn fn = arg->fn;
   void* param = arg->param;
   delete arg;
+  tm_thread_background();
   fn(param);
   return nullptr;
 }
@@ -1811,35 +1683,24 @@ static void custom_ort_join_thread(OrtCustomThreadHandle h) {
   pthread_join(reinterpret_cast<pthread_t>(const_cast<OrtCustomHandleType*>(h)), nullptr);
 }
 
-static void log_and_unlock_cpuset() {
-  uint64_t rmask[2] = {0, 0}, cmask[2] = {0, 0}, wmask[2] = {0, 0};
-  syscall(487, 1, 2, (int64_t)-1, sizeof(rmask), rmask);
-  syscall(487, 2, 2, (int64_t)-1, sizeof(cmask), cmask);
-  syscall(487, 3, 2, (int64_t)-1, sizeof(wmask), wmask);
-  uint64_t old_auth = kernel_get_ucred_authid(getpid());
-  kernel_set_ucred_authid(getpid(), 0x4801000000000013ULL);
-  uint64_t want[2] = {0xFF00ULL, 0};
-  int c_rc = (int)syscall(488, 2, 2, (int64_t)-1, sizeof(want), want);
-  int w_rc = (int)syscall(488, 3, 2, (int64_t)-1, sizeof(want), want);
-  if (old_auth) kernel_set_ucred_authid(getpid(), old_auth);
-  uint64_t after[2] = {0, 0};
-  syscall(487, 3, 2, (int64_t)-1, sizeof(after), after);
-  tm_log("CPU root=0x%lx cset=0x%lx which=0x%lx -> set(c=%d,w=%d) now=0x%lx",
-         (unsigned long)rmask[0], (unsigned long)cmask[0], (unsigned long)wmask[0],
-         c_rc, w_rc, (unsigned long)after[0]);
-}
-
 extern "C" int tm_tts_init(const char* dir, int threads) {
   TtsState& s = st();
   std::lock_guard<std::mutex> g(s.mu);
   if (s.ready) return 0;
-  log_and_unlock_cpuset();
   std::string d(dir);
   s.voices.clear();
   s.default_voice = 0;
+  s.dir = d;
+  s.threads = threads > 0 ? threads : 1;
+  auto have = [&](std::initializer_list<const char*> names) {
+    struct stat info;
+    for (const char* name : names)
+      if (stat((d + "/" + name).c_str(), &info) != 0 || info.st_size <= 0) return false;
+    return true;
+  };
 
   try {
-    int nthr = threads > 0 ? threads : 1;
+    int nthr = s.threads;
     if (!s.env) {
       if (nthr > 1) {
         Ort::ThreadingOptions to;
@@ -1853,112 +1714,46 @@ extern "C" int tm_tts_init(const char* dir, int threads) {
         s.env.reset(new Ort::Env(ORT_LOGGING_LEVEL_WARNING, "thuyetminh_tts"));
       }
     }
-    Ort::SessionOptions so;
-    if (nthr > 1) {
-      so.DisablePerSessionThreads();
-    } else {
-      so.SetIntraOpNumThreads(1);
-      so.SetInterOpNumThreads(1);
-    }
-    so.AddConfigEntry("session.load_model_format", "ORT");
-    so.AddConfigEntry("session.intra_op.allow_spinning", "0");
-
-    /* 1. Kokoro-Vietnamese-Lite (24 kHz studio voices, 1-pass ~0.2s) */
-    std::string k_model = d + "/kokoro_vi_lite.ort";
-    if (FILE* fk = fopen(k_model.c_str(), "rb")) {
-      fclose(fk);
-      if (load_kokoro_vocab(s, d + "/kokoro_vocab.txt") &&
-          load_lexicon_map(s.kokoro_lex, d + "/kokoro_vi_g2p.tsv")) {
-        s.s_kokoro.reset(new Ort::Session(*s.env, k_model.c_str(), so));
-        s.has_kokoro = true;
-        struct KokoroPreset { const char* id; const char* name; const char* gender; const char* desc; int vid; };
-        static const KokoroPreset kKokoro[] = {
-            {"kokoro:diemtrinh", "Diễm Trinh", "female",
-             "Miền Bắc · Nữ tự nhiên chuẩn studio, 24 kHz (~0,2s)", 0},
-            {"kokoro:ducduy",    "Đức Duy",    "male",
-             "Miền Bắc · Nam tự nhiên chuẩn studio, 24 kHz (~0,2s)", 1},
-        };
-        for (const auto& kp : kKokoro) {
-          Voice v;
-          v.id = kp.id; v.name = kp.name; v.gender = kp.gender; v.desc = kp.desc;
-          v.engine = ENG_KOKORO; v.kokoro_vid = kp.vid;
-          s.voices.push_back(std::move(v));
-        }
-        s.default_voice = 0;
-        tm_log("TTS: Kokoro-Vi-Lite sẵn sàng (2 giọng 24kHz, %zu từ)", s.kokoro_lex.size());
+    /* List the voices only; ensure_engine() loads a model when it is needed. */
+    if (have({"kokoro_vi_lite.ort", "kokoro_vocab.txt", "kokoro_vi_g2p.tsv"})) {
+      s.has_kokoro = true;
+      struct KokoroPreset { const char* id; const char* name; const char* gender; const char* desc; int vid; };
+      static const KokoroPreset kKokoro[] = {
+          {"kokoro:diemtrinh", "Diễm Trinh", "female",
+           "Miền Bắc · Nữ tự nhiên chuẩn studio, 24 kHz (~0,2s)", 0},
+          {"kokoro:ducduy",    "Đức Duy",    "male",
+           "Miền Bắc · Nam tự nhiên chuẩn studio, 24 kHz (~0,2s)", 1},
+      };
+      for (const auto& kp : kKokoro) {
+        Voice v;
+        v.id = kp.id; v.name = kp.name; v.gender = kp.gender; v.desc = kp.desc;
+        v.engine = ENG_KOKORO; v.kokoro_vid = kp.vid;
+        s.voices.push_back(std::move(v));
       }
     }
-
-    /* 2. Trà Đá TTS 10M (24 kHz, 2-step ~0.1s, 3 giọng Miền Nam + 8 giọng phong cách) */
-    std::string td_enc = d + "/trada_enc.ort";
-    if (FILE* ft = fopen(td_enc.c_str(), "rb")) {
-      fclose(ft);
-      size_t before_td = s.voices.size();
-      if (load_trada_voices_bin(s, d + "/trada_voices.bin")) {
-        s.s_trada_enc.reset(new Ort::Session(*s.env, td_enc.c_str(), so));
-        s.s_trada_cfm.reset(new Ort::Session(*s.env, (d + "/trada_cfm2.ort").c_str(), so));
-        s.s_trada_dec.reset(new Ort::Session(*s.env, (d + "/trada_dec.ort").c_str(), so));
-        s.istft.init();
-        s.has_trada = true;
-        tm_log("TTS: Trà Đá 10M sẵn sàng (%zu giọng 24kHz siêu tốc)", s.voices.size() - before_td);
+    if (have({"trada_enc.ort", "trada_cfm2.ort", "trada_dec.ort"}))
+      s.has_trada = load_trada_voices_bin(s, d + "/trada_voices.bin");
+    if (have({"piper_csa.ort", "piper_tokens.txt", "vi_piper_g2p.tsv"})) {
+      s.has_piper = true;
+      struct PiperPreset { const char* id; const char* name; const char* gender; const char* desc; int sid; float pitch; float rate; };
+      static const PiperPreset kPiper[] = {
+          {"piper:hatde",    "Hạt Dẻ",             "female", "Miền Bắc · Nữ ấm áp, không trễ (~0,3s)",       0, 1.00f, 0.99f},
+          {"piper:quanghuy", "Quang Huy",          "male",   "Miền Bắc · Nam ấm áp, không trễ (~0,3s)",      2, 1.00f, 0.65f},
+          {"piper:daihai",   "Đại Hải",            "male",   "Miền Bắc · Nam trầm, không trễ (~0,3s)",       2, 0.88f, 0.65f},
+          {"piper:lyly",     "Ly Ly",              "female", "Miền Bắc · Nữ trong trẻo, không trễ (~0,3s)",  1, 1.00f, 0.57f},
+          {"piper:thuha",    "Thu Hà",             "female", "Miền Bắc · Nữ tự nhiên, không trễ (~0,3s)",    3, 1.00f, 0.75f},
+          {"piper:yennhi",   "Yến Nhi (Miền Nam)", "female", "Miền Nam · Nữ nhẹ nhàng, không trễ (~0,3s)",   4, 1.00f, 1.00f},
+      };
+      for (const auto& pp : kPiper) {
+        Voice v;
+        v.id = pp.id; v.name = pp.name; v.gender = pp.gender; v.desc = pp.desc;
+        v.engine = ENG_PIPER; v.piper_sid = pp.sid; v.piper_pitch = pp.pitch; v.piper_rate = pp.rate;
+        s.voices.push_back(std::move(v));
       }
     }
-
-    /* 3. Piper VITS Vietnamese (22.05 kHz, 1-pass ~0.35s, 5 Bắc + 1 Miền Nam) */
-    std::string p_model = d + "/piper_csa.ort";
-    if (FILE* fp = fopen(p_model.c_str(), "rb")) {
-      fclose(fp);
-      if (load_piper_tokens(s, d + "/piper_tokens.txt") &&
-          load_lexicon_map(s.piper_lex, d + "/vi_piper_g2p.tsv")) {
-        s.s_piper.reset(new Ort::Session(*s.env, p_model.c_str(), so));
-        s.has_piper = true;
-        struct PiperPreset { const char* id; const char* name; const char* gender; const char* desc; int sid; float pitch; float rate; };
-        static const PiperPreset kPiper[] = {
-            {"piper:hatde",    "Hạt Dẻ",             "female", "Miền Bắc · Nữ ấm áp, không trễ (~0,3s)",       0, 1.00f, 0.99f},
-            {"piper:quanghuy", "Quang Huy",          "male",   "Miền Bắc · Nam ấm áp, không trễ (~0,3s)",      2, 1.00f, 0.65f},
-            {"piper:daihai",   "Đại Hải",            "male",   "Miền Bắc · Nam trầm, không trễ (~0,3s)",       2, 0.88f, 0.65f},
-            {"piper:lyly",     "Ly Ly",              "female", "Miền Bắc · Nữ trong trẻo, không trễ (~0,3s)",  1, 1.00f, 0.57f},
-            {"piper:thuha",    "Thu Hà",             "female", "Miền Bắc · Nữ tự nhiên, không trễ (~0,3s)",    3, 1.00f, 0.75f},
-            {"piper:yennhi",   "Yến Nhi (Miền Nam)", "female", "Miền Nam · Nữ nhẹ nhàng, không trễ (~0,3s)",   4, 1.00f, 1.00f},
-        };
-        for (const auto& pp : kPiper) {
-          Voice v;
-          v.id = pp.id; v.name = pp.name; v.gender = pp.gender; v.desc = pp.desc;
-          v.engine = ENG_PIPER; v.piper_sid = pp.sid; v.piper_pitch = pp.pitch; v.piper_rate = pp.rate;
-          s.voices.push_back(std::move(v));
-        }
-        tm_log("TTS: Piper VITS sẵn sàng (6 giọng siêu tốc, %zu từ)", s.piper_lex.size());
-      }
-    }
-
-    /* 4. VieNeu-TTS v3 Nano (Balanced Streaming "tạo tới đâu đọc tới đó", 11 studio voices) */
-    for (const auto& e : kVieNeuVocab) s.vn_vocab[e.sym] = e.id;
-    std::string vn_te = d + "/text_encoder.ort";
-    if (FILE* fv = fopen(vn_te.c_str(), "rb")) {
-      fclose(fv);
-      if (load_vieneu_voices_bin(s, d + "/voices_v3_nano.bin") &&
-          load_lexicon_map(s.vn_lex, d + "/vi_g2p.tsv")) {
-        s.s_vn_text.reset(new Ort::Session(*s.env, vn_te.c_str(), so));
-        s.s_vn_dur.reset(new Ort::Session(*s.env, (d + "/duration_predictor.ort").c_str(), so));
-        s.s_vn_ve.reset(new Ort::Session(*s.env, (d + "/vector_estimator.ort").c_str(), so));
-        s.s_vn_dec.reset(new Ort::Session(*s.env, (d + "/codec_decoder.ort").c_str(), so));
-        Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        int64_t null_ids[2] = {1, 2};
-        const int64_t ids_shape[2] = {1, 2};
-        const int64_t style_shape[3] = {1, kStyleTokens, kStyleDim};
-        Ort::Value vals[2] = {
-            Ort::Value::CreateTensor<int64_t>(mem, null_ids, 2, ids_shape, 2),
-            Ort::Value::CreateTensor<float>(mem, s.null_style, kStyleElems, style_shape, 3),
-        };
-        const char* in_n[] = {"ids", "style"};
-        const char* out_n[] = {"ctx"};
-        auto out = s.s_vn_text->Run(Ort::RunOptions{nullptr}, in_n, vals, 2, out_n, 1);
-        const float* p = out[0].GetTensorData<float>();
-        s.null_ctx.assign(p, p + 2 * kStyleDim);
-        s.has_vieneu = true;
-        tm_log("TTS: VieNeu Stream sẵn sàng (11 giọng 24kHz, %zu từ)", s.vn_lex.size());
-      }
-    }
+    if (have({"text_encoder.ort", "duration_predictor.ort", "vector_estimator.ort",
+              "codec_decoder.ort", "vi_g2p.tsv"}))
+      s.has_vieneu = load_vieneu_voices_bin(s, d + "/voices_v3_nano.bin");
 
     if (!s.has_kokoro && !s.has_trada && !s.has_piper && !s.has_vieneu) {
       snprintf(s.status, sizeof s.status, "thiếu model TTS trong %s", dir);
@@ -1978,7 +1773,6 @@ extern "C" int tm_tts_init(const char* dir, int threads) {
       s.worker_started = true;
     }
 
-    s.ready = true;
     std::string engs;
     if (s.has_kokoro) engs += "Kokoro";
     if (s.has_trada)  { if (!engs.empty()) engs += " + "; engs += "Trà Đá"; }
@@ -1986,27 +1780,24 @@ extern "C" int tm_tts_init(const char* dir, int threads) {
     if (s.has_vieneu) { if (!engs.empty()) engs += " + "; engs += "VieNeu Stream"; }
     snprintf(s.status, sizeof s.status, "%s sẵn sàng (%zu giọng)",
              engs.c_str(), s.voices.size());
+    s.ready = true;
     return 0;
   } catch (const std::exception& e) {
     snprintf(s.status, sizeof s.status, "nạp TTS lỗi: %s", e.what());
   } catch (...) {
     snprintf(s.status, sizeof s.status, "nạp TTS lỗi (không rõ)");
   }
-  s.s_kokoro.reset();
-  s.s_trada_enc.reset();
-  s.s_trada_cfm.reset();
-  s.s_trada_dec.reset();
-  s.s_piper.reset();
-  s.s_vn_text.reset();
-  s.s_vn_dur.reset();
-  s.s_vn_ve.reset();
-  s.s_vn_dec.reset();
   return -1;
 }
 
 extern "C" int tm_tts_ready(void) { return st().ready ? 1 : 0; }
 extern "C" const char* tm_tts_status(void) { return st().status; }
-extern "C" int tm_tts_voice_count(void) { return (int)st().voices.size(); }
+extern "C" int tm_tts_voice_count(void) { return st().ready ? (int)st().voices.size() : 0; }
+extern "C" int tm_tts_voice_find(const char* id) {
+  TtsState& s = st();
+  const Voice* v = s.ready ? s.find_voice(id ? id : "") : nullptr;
+  return v ? (int)(v - s.voices.data()) : -1;
+}
 extern "C" const char* tm_tts_voice_id(int i) {
   auto& v = st().voices;
   return (i >= 0 && i < (int)v.size()) ? v[i].id.c_str() : "";
@@ -2024,34 +1815,53 @@ extern "C" const char* tm_tts_voice_desc(int i) {
   return (i >= 0 && i < (int)v.size()) ? v[i].desc.c_str() : "";
 }
 
+// Caller holds q_mu. The player checks the monotonic generation even after a
+// new request has cleared the synthesizer's abort flag.
+static void cancel_locked(TtsState& s) {
+  s.queue.clear();
+  s.abort_flag.store(true);
+  s.playback.cancel();
+}
+
 extern "C" int tm_tts_say(const char* text, const char* voice, float speed, int volume,
                           int interrupt) {
   TtsState& s = st();
-  if (!s.ready || !text || !*text) return -1;
+  // Live lines may arrive after OCR starts but before voices finish loading.
+  if ((!s.ready && interrupt != 2) || !text || !*text) return -1;
   pthread_mutex_lock(&s.q_mu);
-  if (interrupt == 1) {
-    s.queue.clear();
-    s.play_gen.fetch_add(1);
-    s.abort_flag.store(true);
-    pthread_mutex_lock(&s.p_mu);
-    s.play_q.clear();
-    pthread_mutex_unlock(&s.p_mu);
-  } else if (interrupt == 2) {
-    s.queue.clear();
-    if (s.speaking.load() && !s.playing.load()) {
-      s.play_gen.fetch_add(1);
-      s.abort_flag.store(true);
-      pthread_mutex_lock(&s.p_mu);
-      s.play_q.clear();
-      pthread_mutex_unlock(&s.p_mu);
-    }
-  } else if (s.queue.size() >= 4) {
-    s.queue.pop_front();
+  if (interrupt == 1) cancel_locked(s);
+  SpeechJob job{text, voice ? voice : "", speed, volume, audio_us(), interrupt != 1};
+  if (!tm_speech::enqueue(s.queue, std::move(job))) {
+    ++s.overflow;
+    pthread_mutex_unlock(&s.q_mu);
+    return -2;
   }
-  s.queue.push_back(SpeechJob{text, voice ? voice : "", speed, volume});
   pthread_cond_signal(&s.cv);
   pthread_mutex_unlock(&s.q_mu);
   return 0;
+}
+
+extern "C" void tm_tts_prepare(const char* voice) {
+  TtsState& s = st();
+  if (!s.ready) return;
+  pthread_mutex_lock(&s.q_mu);
+  s.prepare_voice = voice ? voice : "";
+  s.prepare = true;
+  s.release = false;
+  pthread_cond_signal(&s.cv);
+  pthread_mutex_unlock(&s.q_mu);
+}
+
+extern "C" int tm_tts_loading(void) { return st().loading.load() ? 1 : 0; }
+
+extern "C" void tm_tts_release(void) {
+  TtsState& s = st();
+  if (!s.ready) return;
+  pthread_mutex_lock(&s.q_mu);
+  s.release = true;
+  s.prepare = false;
+  pthread_cond_signal(&s.cv);
+  pthread_mutex_unlock(&s.q_mu);
 }
 
 extern "C" int tm_tts_bench(char* out, int out_sz) {
@@ -2064,22 +1874,19 @@ extern "C" int tm_tts_bench(char* out, int out_sz) {
 extern "C" void tm_tts_stop(void) {
   TtsState& s = st();
   pthread_mutex_lock(&s.q_mu);
-  s.queue.clear();
-  s.play_gen.fetch_add(1);
-  s.abort_flag.store(true);
+  cancel_locked(s);
   pthread_mutex_unlock(&s.q_mu);
-  pthread_mutex_lock(&s.p_mu);
-  s.play_q.clear();
-  pthread_mutex_unlock(&s.p_mu);
 }
+
+extern "C" int tm_tts_start_ms(void) { return st().playback.start_ms.load(); }
+extern "C" unsigned tm_tts_overflow(void) { return st().overflow.load(); }
 
 extern "C" int tm_tts_busy(void) {
   TtsState& s = st();
-  if (s.speaking.load() || s.playing.load()) return 1;
   pthread_mutex_lock(&s.q_mu);
-  int b = !s.queue.empty() ? 1 : 0;
+  bool busy = !s.queue.empty() || s.processing || s.playback.busy;
   pthread_mutex_unlock(&s.q_mu);
-  return b;
+  return busy;
 }
 
 extern "C" int tm_tts_synthesizing(void) {

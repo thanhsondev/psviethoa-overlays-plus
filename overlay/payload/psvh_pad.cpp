@@ -1,6 +1,7 @@
 /* PSVIETHOA: xem psvh_pad.hpp. */
 #include "psvh_pad.hpp"
 #include "psvh_cheat_menu.hpp"
+#include "psvh_combo.hpp"
 
 #include "../common/bootstrap.h"
 #include "../common/log.h"
@@ -156,6 +157,15 @@ void psvh_pad_shutdown() {
     s_handle = -1;
 }
 
+#ifdef PSVH_SELFTEST
+static volatile uint32_t s_test_mask;
+static volatile uint64_t s_test_until;
+void psvh_pad_test_press(uint32_t mask, unsigned ms) {
+    s_test_until = now_ms() + ms;
+    s_test_mask = mask;
+}
+#endif
+
 bool psvh_pad_poll(PsvhPadState* out) {
     if (!out) return false;
     out->held = 0;
@@ -212,6 +222,9 @@ bool psvh_pad_poll(PsvhPadState* out) {
 
     uint32_t held = 0;
     memcpy(&held, buf, sizeof(held));
+#ifdef PSVH_SELFTEST
+    if (now_poll < s_test_until) held |= s_test_mask;
+#endif
 
     out->held = held;
     out->pressed = held & ~s_prev_held;
@@ -223,37 +236,10 @@ bool psvh_pad_poll(PsvhPadState* out) {
 }
 
 bool psvh_pad_combo_fired(uint32_t combo, int hold_ms) {
-    static uint64_t since = 0;
-    static bool fired = false;
-
-    if (!combo) return false;
-
     /* Khong goi psvh_pad_poll o day: menu can edge cua tung nut rieng, nen
      * luong menu moi la noi poll. Ham nay chi doc lai trang thai gan nhat. */
-    uint32_t held = s_prev_held;
-
-    if ((held & combo) != combo) {
-        since = 0;
-        fired = false;
-        return false;
-    }
-
-    uint64_t now = now_ms();
-    if (since == 0) {
-        since = now;
-        /* Giu 0 ms thi an ngay, nhung van phai nha ra moi tinh lan sau. */
-        if (hold_ms <= 0 && !fired) {
-            fired = true;
-            return true;
-        }
-        return false;
-    }
-
-    if (!fired && hold_ms > 0 && now - since >= (uint64_t)hold_ms) {
-        fired = true;
-        return true;
-    }
-    return false;
+    static psvh::ComboHold hold;
+    return hold.update(s_prev_held, combo, hold_ms, now_ms());
 }
 
 /* ------------------------------------------------------------- ten nut ---- */

@@ -16,6 +16,10 @@ void overlay_log_init(void) {
     mkdir("/user/data", 0777);
     mkdir("/user/data/overlay", 0777);
     chmod("/user/data/overlay", 0777);
+    /* Both processes append here for as long as the console is on. */
+    struct stat st;
+    if (stat("/data/overlay/overlay.log", &st) == 0 && st.st_size > 512 * 1024)
+        rename("/data/overlay/overlay.log", "/data/overlay/overlay.old.log");
     s_log_initialized = 1;
 }
 
@@ -48,7 +52,6 @@ void overlay_log(const char* level, const char* fmt, ...) {
     overlay_log_init();
     static const char* const paths[] = {
         "/data/overlay/overlay.log",
-        "/data/overlay/log.txt",
         "/user/data/overlay/overlay.log",
         "/system_tmp/ps5_overlay.log",
         NULL
@@ -58,6 +61,7 @@ void overlay_log(const char* level, const char* fmt, ...) {
         if (fd >= 0) {
             write(fd, line, (size_t)line_len);
             close(fd);
+            break; /* the others are fallbacks; /system_tmp is RAM */
         }
     }
 }

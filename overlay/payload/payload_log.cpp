@@ -13,17 +13,14 @@ __attribute__((section(".data"))) static int s_payload_log_init = 0;
 extern "C" void overlay_log_init(void) {
     if (s_payload_log_init || !ptr_syscall) return;
     // SYS_mkdir = 136, SYS_chmod = 15
-    __syscall(136, "/data", 0777);
-    __syscall(136, "/data/overlay", 0777);
-    __syscall(15,  "/data/overlay", 0777);
     __syscall(136, "/user/data", 0777);
     __syscall(136, "/user/data/overlay", 0777);
     __syscall(15,  "/user/data/overlay", 0777);
     s_payload_log_init = 1;
 }
 
-static void payload_write_file(const char* path, const char* data, size_t len) {
-    if (!ptr_syscall) return;
+static bool payload_write_file(const char* path, const char* data, size_t len) {
+    if (!ptr_syscall) return false;
     // SYS_open = 5, SYS_write = 4, SYS_close = 6
     // O_WRONLY | O_CREAT | O_APPEND = 0x0209
     long fd = __syscall(5, path, 0x0209, 0666);
@@ -33,7 +30,9 @@ static void payload_write_file(const char* path, const char* data, size_t len) {
     if (fd >= 0) {
         __syscall(4, fd, data, len);
         __syscall(6, fd);
+        return true;
     }
+    return false;
 }
 
 extern "C" void overlay_log(const char* level, const char* fmt, ...) {
@@ -59,8 +58,10 @@ extern "C" void overlay_log(const char* level, const char* fmt, ...) {
 
     // 2. Write to disk files via direct kernel syscall
     overlay_log_init();
-    payload_write_file("/data/overlay/overlay.log", line, (size_t)line_len);
-    payload_write_file("/data/overlay/log.txt", line, (size_t)line_len);
-    payload_write_file("/user/data/overlay/overlay.log", line, (size_t)line_len);
-    payload_write_file("/system_tmp/ps5_overlay.log", line, (size_t)line_len);
+    // One copy only. /data is /user/data, but SceShellUI has its own /data in RAM
+    // that nobody else can read. /system_tmp is the fallback.
+    static const char* const paths[] = {"/user/data/overlay/overlay.log",
+                                        "/system_tmp/ps5_overlay.log"};
+    for (const char* path : paths)
+        if (payload_write_file(path, line, (size_t)line_len)) break;
 }

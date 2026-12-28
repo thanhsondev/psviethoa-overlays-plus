@@ -19,6 +19,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -29,7 +30,6 @@ LLVM_BIN = Path(os.environ.get("LLVM_BIN", r"C:\Program Files\LLVM\bin"))
 PS5_HOST = os.environ.get("PS5_HOST", "192.168.100.249")
 ORT_SRC = Path(os.environ.get("ORT_SRC", r"C:\tm_build\ort"))
 ORT_BUILD = Path(os.environ.get("ORT_BUILD", r"C:\tm_build\ort_min"))
-MBEDTLS_DIR = Path(os.environ.get("MBEDTLS_DIR", r"C:\tm_build\mbedtls"))
 TM_DIR = HERE / "overlay" / "thuyetminh"
 
 TARGETS = {
@@ -42,7 +42,7 @@ TARGETS = {
     },
     "engine": {
         "dir": TM_DIR,
-        "sources": ["tm_engine_main.cpp", "tm_service.cpp", "tm_translate.cpp",
+        "sources": ["tm_engine_main.cpp", "tm_service.cpp", "tm_translate.cpp", "tm_local_mt.cpp",
                     "tm_ocr.cpp", "tm_capture.c", "tm_tts.cpp"],
         "objdir": HERE / "build" / "engine",
         "out": "tm_engine.elf",
@@ -72,7 +72,9 @@ COMMON = ["--no-default-config", "-target", "x86_64-sie-ps5",
           "-fvisibility-nodllstorageclass=default",
           "-isysroot", str(SDK), "-isystem", str(SYS / "include"),
           "-fno-stack-protector", "-fno-plt", "-femulated-tls",
-          "-fPIC", "-O2", "-Wall"]
+          "-fPIC", "-O2", "-Wall", "-ffunction-sections", "-fdata-sections",
+          # Release files must not carry the folder names of this PC.
+          f"-ffile-prefix-map={HERE}=."]
 
 
 def tool(name: str) -> str:
@@ -102,7 +104,7 @@ def build(name: str) -> Path:
     env = dict(os.environ, SCE_PROSPERO_SDK_DIR=str(SDK) + os.sep)
     objdir = t.get("objdir", t["dir"] / "obj")
     objdir.mkdir(parents=True, exist_ok=True)
-    objs = []
+    objs, jobs = [], []
     for src in t["sources"]:
         src_p = t["dir"] / src
         obj = objdir / (src_p.stem + ".o")
@@ -116,16 +118,15 @@ def build(name: str) -> Path:
             flags += ["-stdlib++-isystem", str(SYS / "include/c++/v1"), "-frtti",
                       "-fexceptions", "-std=gnu++20", "-march=znver2"]
         if t.get("ort"):
-            flags += ["-I", str(ORT_SRC / "include/onnxruntime/core/session"),
-                      "-I", str(MBEDTLS_DIR / "include")]
-        run([cc, *flags, "-I", str(t["dir"]), "-c", src_p, "-o", obj], env)
+            flags += ["-I", str(ORT_SRC / "include/onnxruntime/core/session")]
+        jobs.append([cc, *flags, "-I", str(t["dir"]), "-c", src_p, "-o", obj])
         objs.append(obj)
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        list(pool.map(lambda job: run(job, env), jobs))
     out = objdir / t["out"] if "objdir" in t else t["dir"] / t["out"]
     libs = []
     if t.get("ort"):
-        mbed_a = MBEDTLS_DIR / "build_ps5" / "libmbedtls_ps5.a"
-        extra_a = [str(mbed_a)] if mbed_a.exists() else []
-        libs += ["--start-group", *ort_libs(), *extra_a, "--end-group"]
+        libs += ["--start-group", *ort_libs(), "--end-group"]
     libs += (["-lunwind", "-lc++abi", "-lc++"] if t["cxx"] else []) + \
         ["-lc", *t["libs"], "-lSceLibcInternal", "-lSceNet"]
     gc = ["--gc-sections", "--strip-all"] if t.get("ort") else []

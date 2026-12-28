@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "tm_ocr.h"
+#include "tm_thread.h"
 
 #include <onnxruntime_cxx_api.h>
 #include <pthread.h>
@@ -230,6 +231,7 @@ static void* ocr_ort_thread_trampoline(void* p) {
   OrtThreadWorkerFn fn = arg->fn;
   void* param = arg->param;
   delete arg;
+  tm_thread_background();
   fn(param);
   return nullptr;
 }

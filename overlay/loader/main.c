@@ -11,6 +11,13 @@
 #include "../common/log.h"
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 /* PSVIETHOA: thong bao va tile chay o luong RIENG.
@@ -22,6 +29,70 @@
  * dung ca ngay cung khong anh huong gi. */
 static volatile int g_cosmetics_done = 0;
 
+/* Re-running the ELF while the previous payload is still inside SceShellUI
+ * is unsafe.  Check the ready marker and one of the overlay HTTP ports before
+ * ptrace/inject so a second loader only refreshes the companion services. */
+static int overlay_http_alive(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    struct timeval tv = {0, 300000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int ok = 0;
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0) {
+        static const char req[] = "GET /api/netinfo HTTP/1.0\r\n\r\n";
+        if (send(fd, req, sizeof(req) - 1, 0) > 0) {
+            char b[32] = {0};
+            ssize_t n = recv(fd, b, sizeof(b) - 1, 0);
+            ok = n >= 12 && strncmp(b, "HTTP/1.", 7) == 0;
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+/* The voice bridge of the overlay listens on loopback only, so it survives a
+ * lost network that takes the web port down. */
+static int overlay_bridge_alive(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(8391);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int ok = connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0;
+    close(fd);
+    return ok;
+}
+
+/* 1 = running, 0 = not there, -1 = there but its web port does not answer. */
+static int overlay_already_running(pid_t shellui_pid) {
+    int fd = open("/system_tmp/ps5_overlay_ready", O_RDONLY);
+    if (fd < 0) return 0;
+    char b[32] = {0};
+    ssize_t n = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (n <= 0 || atoi(b) != (int)shellui_pid) return 0;
+    const int ports[] = {8386, 8585, 8282, 8989};
+    /* It opens a lost port again by itself; give it a few seconds. */
+    for (int round = 0; round < 8; round++) {
+        for (size_t i = 0; i < sizeof(ports) / sizeof(ports[0]); i++)
+            if (overlay_http_alive(ports[i])) return 1;
+        if (!overlay_bridge_alive()) break;
+        usleep(500000);
+    }
+    if (overlay_bridge_alive()) return -1;
+    /* A stale marker after a crash must not block recovery. */
+    unlink("/system_tmp/ps5_overlay_ready");
+    return 0;
+}
+
 static void *cosmetics_thread(void *arg) {
     (void)arg;
 
@@ -29,8 +100,8 @@ static void *cosmetics_thread(void *arg) {
     usleep(300000);
 
     notify_send(PSVH_T(
-        "PSVIETHOA OVERLAYS 2.0 + Dịch Game Online/Offline đang chạy!\nQuét mã QR trên TV hoặc vào cổng :8386/#translate trên điện thoại.",
-        "PSVIETHOA OVERLAYS 2.0 + Game Translator is running!\nScan the TV QR code or open :8386/#translate on your phone."));
+        "PSVietHoa đã sẵn sàng.\nVào game, cách mở menu sẽ hiện trên màn hình.",
+        "PSVietHoa is ready.\nStart a game and the screen shows how to open the menu."));
     LOG_INFO("Da gui thong bao");
 
     char tile_msg[160] = {0};
@@ -73,21 +144,36 @@ int main(int argc, char const* argv[]) {
     if (shellui_pid <= 0) {
         LOG_ERROR("Could not find SceShellUI process!");
         restore_authid(orig_authid);
-        notify_send(PSVH_T("PSVIETHOA OSD: không tìm thấy SceShellUI.",
-                           "PSVIETHOA OSD: SceShellUI not found."));
+        notify_send(PSVH_T("PSVietHoa: không tìm thấy giao diện PS5 (SceShellUI).\nKhởi động lại PS5 rồi nạp lại.",
+                           "PSVietHoa: SceShellUI not found.\nRestart the PS5, then load it again."));
         return -1;
     }
 
-    LOG_INFO("Found SceShellUI PID: %d. Injecting overlay payload...", shellui_pid);
-    if (!inject_elf_into_pid(shellui_pid, overlay_payload_start)) {
+    int overlay_running = overlay_already_running(shellui_pid);
+    if (overlay_running < 0) {
+        /* A second copy in the same process crashes the console. */
+        LOG_ERROR("An older overlay is still in SceShellUI PID %d without its web port; not injecting", shellui_pid);
+        restore_authid(orig_authid);
+        notify_send(PSVH_T("PSVietHoa: bản cũ còn trong máy và đã mất kết nối.\nKhởi động lại PS5 rồi nạp lại.",
+                           "PSVietHoa: the old copy is still loaded and lost its connection.\nRestart the PS5, then load it again."));
+        return -1;
+    }
+    if (overlay_running) {
+        LOG_INFO("Overlay payload already running in SceShellUI PID %d; skip duplicate injection", shellui_pid);
+    } else {
+        LOG_INFO("Found SceShellUI PID: %d. Injecting overlay payload...", shellui_pid);
+    }
+    if (!overlay_running && psvh_menu_art_install() != 0)
+        LOG_WARN("Khong ghi duoc anh menu, dung khung mau");
+    if (!overlay_running && !inject_elf_into_pid(shellui_pid, overlay_payload_start)) {
         LOG_ERROR("Failed to inject overlay payload into SceShellUI!");
         restore_authid(orig_authid);
-        notify_send(PSVH_T("PSVIETHOA OSD: nạp vào SceShellUI thất bại.\nThử nạp lại một lần nữa.",
-                           "PSVIETHOA OSD: failed to load into SceShellUI.\nPlease run the ELF again."));
+        notify_send(PSVH_T("PSVietHoa: chưa nạp được. Hãy nạp lại một lần nữa.",
+                           "PSVietHoa: loading failed. Please load it again."));
         return -1;
     }
 
-    LOG_INFO("Overlay successfully injected into SceShellUI!");
+    LOG_INFO("Overlay payload ready in SceShellUI (injected=%s)", overlay_running ? "no, already present" : "yes");
 
     /* PSVIETHOA: BAT DICH VU CHEAT TRUOC MOI THU KHAC.
      *

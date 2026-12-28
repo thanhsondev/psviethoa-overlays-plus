@@ -23,3 +23,4 @@ __pycache__/
 /release/thuyetminh/models/tts/*.bin
 /release/thuyetminh/models/tts/*.tsv
 /release/thuyetminh/viethoa/*.vhbin
+/release/thuyetminh/models/mt/*.bin

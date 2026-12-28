@@ -315,55 +315,55 @@ MonoObject* CreateUIFont(int size, int style, int weight) {
     return realInstance;
 }
 
-void Widget_Append_Child(MonoObject* widget, MonoObject* child) {
-    if (!widget || !child) return;
-    MonoClass* widgetClass = mono_class_from_name(pui_img, "Sce.PlayStation.PUI.UI2", "Widget");
-    if (!widgetClass) return;
-    MonoMethod* appendChild = mono_class_get_method_from_name(widgetClass, "AppendChild", 1);
-    if (!appendChild) return;
-
-    void* args[1] = { child };
-    MonoObject* exc = nullptr;
-    mono_runtime_invoke(appendChild, widget, args, &exc);
+static const char* exception_name(MonoObject* exc) {
+    auto get_class = (MonoClass* (*)(MonoObject*))g_bargs.mono_object_get_class;
+    auto get_name = (const char* (*)(MonoClass*))g_bargs.mono_class_get_name;
+    MonoClass* klass = exc && get_class ? get_class(exc) : nullptr;
+    const char* name = klass && get_name ? get_name(klass) : nullptr;
+    return name ? name : "?";
 }
 
-void Patch_Main_thread_Check(MonoImage* core_img) {
-    if (!core_img) return;
-    MonoClass* diag_class = mono_class_from_name(core_img, "Sce.PlayStation.Core.Runtime", "Diagnostics");
-    if (!diag_class) {
-        LOG_ERROR("Diagnostics class not found in Sce.PlayStation.Core");
-        return;
-    }
-    MonoMethod* check_method = mono_class_get_method_from_name(diag_class, "CheckRunningOnMainThread", 0);
-    if (!check_method) {
-        LOG_ERROR("CheckRunningOnMainThread method not found");
-        return;
-    }
-    uint64_t real_addr = (uint64_t)mono_compile_method(check_method);
-    if (!real_addr) {
-        LOG_ERROR("Failed to compile CheckRunningOnMainThread");
-        return;
-    }
-    LOG_INFO("CheckRunningOnMainThread address: 0x%lx", (unsigned long)real_addr);
+/* The same few setters run every frame while the menu moves. UI thread only. */
+MonoMethod* Find_Setter(MonoClass* klass, const char* property_name) {
+    static struct { MonoClass* klass; const char* name; MonoMethod* setter; } cache[128];
+    const size_t hash = ((uintptr_t)klass >> 4) * 31 + (uintptr_t)property_name;
+    auto& entry = cache[(hash ^ hash >> 7) % 128];
+    if (entry.klass == klass && entry.name == property_name) return entry.setter;
+    MonoProperty* prop = mono_class_get_property_from_name(klass, property_name);
+    MonoMethod* setter = prop ? mono_property_get_set_method(prop) : nullptr;
+    entry = {klass, property_name, setter};
+    return setter;
+}
 
-    uint64_t page_addr = real_addr & ~0xFFFULL;
-    int r = -1;
-    if (sceKernelMprotect) {
-        r = sceKernelMprotect((void*)page_addr, 0x1000, 7); // PROT_READ | PROT_WRITE | PROT_EXEC
+SetResult Invoke_Setter(MonoMethod* setter, MonoObject* instance, const char* name, void* argument) {
+    void* args[1] = {argument};
+    MonoObject* exc = nullptr;
+    mono_runtime_invoke(setter, instance, args, &exc);
+    if (!exc) return SET_DONE;
+    const char* type = exception_name(exc);
+    static int logged = 0;
+    if (logged < 40) {
+        ++logged;
+        LOG_WARN("Setting %s threw %s", name, type);
     }
-    if (r != 0) {
-        r = kernel_mprotect(getpid(), page_addr, 0x1000, 7);
-    }
+    /* No invoke wrapper for this signature in ahead-of-time code. */
+    return strcmp(type, "ExecutionEngineException") == 0 ? SET_NEEDS_THUNK : SET_FAILED;
+}
 
-    if (r == 0) {
-        *(volatile uint8_t*)real_addr = 0xC3; // x86 'ret'
-        if (sceKernelMprotect) {
-            sceKernelMprotect((void*)page_addr, 0x1000, 5); // PROT_READ | PROT_EXEC
-        } else {
-            kernel_mprotect(getpid(), page_addr, 0x1000, 5);
-        }
-        LOG_INFO("CheckRunningOnMainThread successfully patched with ret (0xC3)!");
-    } else {
-        LOG_ERROR("Failed to mprotect CheckRunningOnMainThread page (r=%d)", r);
+void Widget_Append_Child(MonoObject* widget, MonoObject* child) {
+    if (!widget || !child) return;
+    if (!g_psvh_ui.running()) {
+        psvh_ui([&] { Widget_Append_Child(widget, child); });
+        return;
     }
+    static MonoMethod* append = nullptr;
+    if (!append) {
+        MonoClass* widget_class = mono_class_from_name(pui_img, "Sce.PlayStation.PUI.UI2", "Widget");
+        if (widget_class) append = mono_class_get_method_from_name(widget_class, "AppendChild", 1);
+        if (!append) return;
+    }
+    void* args[1] = { child };
+    MonoObject* exc = nullptr;
+    mono_runtime_invoke(append, widget, args, &exc);
+    if (exc) LOG_WARN("AppendChild threw %s", exception_name(exc));
 }

@@ -8,7 +8,7 @@ extern "C" {
 
 #define TM_ROOT      "/data/thuyetminh"
 #define TM_PORT      8390
-#define TM_VERSION   "0.3.0"
+#define TM_VERSION   "1.0.0-beta.2"
 
 /* Ask an engine that is already running to exit (frees the port). */
 void tm_service_ask_old_to_quit(void);
@@ -20,6 +20,9 @@ int tm_service_start(void);
 int tm_service_alive(void);
 
 void tm_log(const char *fmt, ...);
+
+/* System notification, also seen on the home screen (tm_engine_main.cpp). */
+void tm_notify(const char *msg);
 
 #ifdef __cplusplus
 }

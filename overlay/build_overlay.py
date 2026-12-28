@@ -81,7 +81,9 @@ COMPILE_COMMON = ['--no-default-config', '-target', 'x86_64-sie-ps5',
                   '-fvisibility-nodllstorageclass=default',
                   '-isysroot', SDK,
                   '-fno-stack-protector', '-fno-plt', '-femulated-tls',
-                  '-fPIC', '-O2']
+                  '-fPIC', '-O2', '-ffunction-sections', '-fdata-sections',
+                  # Release files must not carry the folder names of this PC.
+                  f'-ffile-prefix-map={HERE.parent}=.']
 
 
 def link(output, objects, env, *, cxx, startfiles, extra_libs=()):
@@ -96,6 +98,7 @@ def link(output, objects, env, *, cxx, startfiles, extra_libs=()):
     args = [tool('ld.lld'), '-m', 'elf_x86_64', '-pie', '-e', '_start',
             '-T', SDK / 'ldscripts/elf_x86_64.x', '--eh-frame-hdr',
             '-z', 'max-page-size=0x4000', '-mllvm', '-emulated-tls',
+            '--gc-sections', '--strip-all',
             '--hash-style=gnu', '-L', SYS / 'lib', '-L', HBROOT / 'lib',
             '-o', output]
     if startfiles:
@@ -150,11 +153,42 @@ def compile_all(sources, objdir, env, flags):
     return [obj for _args, obj in jobs]
 
 
+def sync_embedded_catalog(src: Path) -> None:
+    """Refresh the fallback catalog used by the SceShellUI web server.
+
+    SceShellUI cannot read /data consistently across firmware builds.  The
+    engine still uses the on-disk catalog, while the overlay carries this
+    compact JSON copy for the picker when the file open is denied.
+    """
+    catalog = src.parent / 'release' / 'thuyetminh' / 'viethoa' / 'catalog_ui.json'
+    header = src / 'payload' / 'psvh_catalog.hpp'
+    if not catalog.is_file():
+        return
+    body = catalog.read_text(encoding='utf-8')
+    delimiter = 'PSVHCAT'
+    if f'){delimiter}"' in body:
+        raise SystemExit('catalog_ui.json contains the embedded-string delimiter')
+    generated = (
+        '// Generated from release/thuyetminh/viethoa/catalog_ui.json.\n'
+        '#pragma once\n\n'
+        'namespace psvh {\n'
+        f'static const char kEmbeddedCatalogJson[] = R"{delimiter}(\n'
+        f'{body}\n'
+        f'){delimiter}";\n'
+        'static constexpr unsigned kEmbeddedCatalogJsonSize = sizeof(kEmbeddedCatalogJson) - 1;\n'
+        '}\n'
+    )
+    if not header.is_file() or header.read_text(encoding='utf-8') != generated:
+        header.write_text(generated, encoding='utf-8')
+
+
 def main():
     parser = argparse.ArgumentParser()
     default_src = HERE if (HERE / 'payload/main.cpp').is_file() else (HERE / '_ref/ps5-new-overlay')
     parser.add_argument('--src', default=str(default_src))
     parser.add_argument('--out', default=str(HERE.parent / 'build/overlay'))
+    parser.add_argument('--selftest', action='store_true',
+                        help='let a PC press buttons over HTTP; never release this build')
     args = parser.parse_args()
 
     src = Path(args.src).resolve()
@@ -162,6 +196,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     if not (src / 'payload/main.cpp').is_file():
         raise SystemExit(f'Khong thay nguon o {src}')
+    sync_embedded_catalog(src)
     env = sdk_env()
 
     payload_elf = out / 'overlay_payload.elf'
@@ -174,6 +209,8 @@ def main():
     payload_flags = ['-march=znver2', '-fPIE', '-Wall', '-Wno-unused-function',
                      '-Wno-deprecated', '-Wno-unused-command-line-argument',
                      '-I', str(src / 'payload'), '-I', str(src / 'common')]
+    if args.selftest:
+        payload_flags.append('-DPSVH_SELFTEST')
     objects = compile_all(payload_sources, out / 'obj_payload', env,
                           payload_flags)
     link(payload_elf, objects, env, cxx=True, startfiles=False)
@@ -201,6 +238,8 @@ def main():
     loader_sources = sorted((src / 'loader').glob('*.c')) + [embed]
     loader_flags = ['-Wall', '-Wno-unused-function',
                     '-I', str(src / 'loader'), '-I', str(src / 'common')]
+    if args.selftest:
+        loader_flags.append('-DPSVH_SELFTEST')
     objects = compile_all(loader_sources, out / 'obj_loader', env,
                           loader_flags)
     link(loader_elf, objects, env, cxx=False, startfiles=True)

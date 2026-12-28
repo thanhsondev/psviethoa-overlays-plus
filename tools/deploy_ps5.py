@@ -73,7 +73,28 @@ def main() -> int:
     args = ap.parse_args()
 
     host = args.host
+    candidate_ports = [args.web_port, 8585, 8282, 8989]
+    overlay_elf = Path(os.environ.get("PS5_OVERLAY_ELF", ""))
+    if not overlay_elf.is_file():
+        overlay_elf = HERE / "build" / "overlay" / "psvh_overlay.elf"
+    if not overlay_elf.is_file():
+        overlay_elf = HERE / "release" / "psvh_overlay.elf"
+    engine_elf = Path(os.environ.get("PS5_ENGINE_ELF", ""))
+    if not engine_elf.is_file():
+        engine_elf = HERE / "build" / "engine" / "tm_engine.elf"
+    if not engine_elf.is_file():
+        engine_elf = REL / "thuyetminh" / "tm_engine.elf"
+
     base = f"http://{host}:{args.web_port}"
+    for p in candidate_ports:
+        probe = f"http://{host}:{p}"
+        try:
+            with urllib.request.urlopen(probe + "/api/netinfo", timeout=1.2):
+                base = probe
+                args.web_port = p
+                break
+        except Exception:
+            pass
     gemini_key = os.environ.get("PS5_GEMINI_KEY", "").strip()
 
     if not args.verify_only:
@@ -114,7 +135,7 @@ def main() -> int:
         except Exception:
             pass
 
-        ftp_upload_if_needed(ftp, REL / "thuyetminh/tm_engine.elf", "/data/thuyetminh/tm_engine.elf", force=True)
+        ftp_upload_if_needed(ftp, engine_elf, "/data/thuyetminh/tm_engine.elf", force=True)
         vh_dir = REL / "thuyetminh/viethoa"
         for item in sorted(vh_dir.iterdir()):
             if not item.is_file():
@@ -125,7 +146,6 @@ def main() -> int:
             ftp_upload_if_needed(ftp, item, f"/data/thuyetminh/viethoa/{item.name}", force=not is_big_bin)
         ftp.quit()
 
-        overlay_elf = REL / "psvh_overlay.elf"
         data = overlay_elf.read_bytes()
         print(f"==> 2. Sending {overlay_elf.name} ({len(data):,} bytes) to {host}:{args.elf_port}...")
         with socket.create_connection((host, args.elf_port), timeout=10) as s:
@@ -134,17 +154,26 @@ def main() -> int:
     state = None
     for attempt in range(28):
         time.sleep(1.0)
-        try:
-            state = http_json(f"{base}/api/tm/state", timeout=4.0)
-            if state.get("ok"):
-                break
-        except Exception:
-            if attempt in (4, 11):
+        for p in candidate_ports:
+            probe = f"http://{host}:{p}"
+            try:
+                state = http_json(f"{probe}/api/tm/state", timeout=4.0)
+                base = probe
+                args.web_port = p
+                if state.get("ok"):
+                    break
+            except Exception:
+                continue
+        if state and state.get("ok"):
+            break
+        if attempt in (4, 11):
+            for p in candidate_ports:
                 try:
-                    svc = http_json(f"{base}/api/tm/service", {"enabled": True}, timeout=5.0)
-                    print(f"  [INFO] Triggered /api/tm/service start (attempt {attempt + 1}): {svc}")
+                    svc = http_json(f"http://{host}:{p}/api/tm/service", {"enabled": True}, timeout=5.0)
+                    print(f"  [INFO] Triggered /api/tm/service start on :{p} (attempt {attempt + 1}): {svc}")
+                    break
                 except Exception:
-                    pass
+                    continue
     if not state or not state.get("ok"):
         print("  [WARN] tm_engine /api/tm/state not ready yet!", file=sys.stderr)
         return 1
@@ -161,7 +190,16 @@ def main() -> int:
     print(f"  [OK]   Engine Version: {state.get('version')} | HTTPS Ready: {state.get('translate', {}).get('http_ready')}")
 
     profs = http_json(f"{base}/api/tm/profiles")
-    print(f"  [OK]   Catalog loaded: {profs.get('count')} games, {profs.get('vh_badge_count')} 'Việt hóa' badges")
+    catalog_count = int(profs.get("count") or 0)
+    catalog_games = profs.get("games") if isinstance(profs.get("games"), list) else []
+    if catalog_count <= 0 or len(catalog_games) < catalog_count:
+        print(
+            f"  [ERR]  Catalog endpoint returned {catalog_count} games "
+            f"({len(catalog_games)} records). Refusing to continue with a broken picker.",
+            file=sys.stderr,
+        )
+        return 2
+    print(f"  [OK]   Catalog loaded: {catalog_count} games, {profs.get('vh_badge_count')} 'Việt hóa' badges")
 
     print("\n==> 3. Activating 'grand-theft-auto-vi' (629,280 lines) on PS5 & testing 1:1 Compare-Text...")
     ap_res = http_json(f"{base}/api/tm/apply_profile", {"id": "grand-theft-auto-vi", "apply_regions": False}, timeout=20.0)

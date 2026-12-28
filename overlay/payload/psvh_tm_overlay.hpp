@@ -1,5 +1,5 @@
 /* PSVIETHOA Thuyet Minh & Dich Game PS5 TV Overlay:
- *  - Startup & Menu QR Code Card (http://<ps5_ip>:8386/#tm) right on PS5 TV screen
+ *  - Five-second welcome card and on-demand pairing QR (http://<ps5_ip>:8386/#translate)
  *  - Live Translated Vietnamese Subtitle Overlay (Cinema Bottom Bar OR Cover Game Box)
  *  - Debug Region Outlines & On-TV DualSense Region Editor
  *
@@ -15,8 +15,7 @@ struct PsvhTmRoots {
 };
 void psvh_tm_overlay_bind_roots(PsvhTmRoots* roots);
 
-/* Call every loop tick (~50 ms). `root_widget` is the active Scene RootWidget
- * (Game scene when in-game, or Home TopMenu scene while startup QR is shown). */
+/* Call each UI tick with the Game scene root or nullptr outside gameplay. */
 bool psvh_tm_overlay_tick(MonoDomain* domain, MonoClass* widget_class,
                           MonoClass* panel_class, MonoClass* label_class,
                           MonoObject* root_widget, bool menu_open,

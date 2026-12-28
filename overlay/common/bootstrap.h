@@ -98,6 +98,16 @@ typedef struct {
     /* PSVIETHOA: chan tay cam vao game khi menu/chinh vung tren TV dang mo. */
     uint64_t scePadSetProcessFocus;
     uint64_t scePadSetProcessPrivilege;
+
+    /* PSVIETHOA: chon dung ham dung ImageAsset(string) cho anh cua menu. */
+    uint64_t mono_method_desc_new;
+    uint64_t mono_method_desc_search_in_class;
+
+    /* PSVIETHOA: gan viec ve vao dung luong giao dien cua SceShellUI. */
+    uint64_t mono_class_get_field_from_name;
+    uint64_t mono_field_get_offset;
+    uint64_t mono_object_get_class;
+    uint64_t mono_class_get_name;
 } PayloadBootstrapArgs;
 
 #ifdef __cplusplus

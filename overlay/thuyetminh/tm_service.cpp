@@ -1,21 +1,22 @@
-/* Thuyet Minh engine: HTTP API (port 8390) + region watch loop.
- *
- * Watch loop, per enabled region, ~15 times a second:
- *   1. read only the frame rows the regions cover (tm_cap_grab_rows)
- *   2. take a coarse sample of the region (every 4th pixel)
- *   3. the region is "settled" once the sample stopped changing for
- *      stable_ms; a settled region whose picture differs from the one last
- *      OCR'd is OCR'd again
- *   4. the text is spoken when it is not (nearly) the text spoken last
- *
+/* Thuyet Minh HTTP API and subtitle watcher.
+ * Changed crops feed a per-region tracker. Vietnamese lines go directly
+ * to speech, while the translation worker processes other lines in order.
  * See API.md for the HTTP contract.
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "tm_service.h"
+#include "tm_thread.h"
 
 #include "tm_capture.h"
+#include "tm_dialogue.hpp"
+#include "tm_file.hpp"
+#include "tm_mode.hpp"
+#include "tm_saved.hpp"
+#include "tm_speech.hpp"
+#include "tm_voice.hpp"
 #include "tm_ocr.h"
 #include "tm_translate.h"
+#include "tm_local_mt.h"
 #include "tm_tts.h"
 
 #include <sys/socket.h>
@@ -27,6 +28,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
+#include <dirent.h>
 #include <errno.h>
 #include <ps5/klog.h>
 #include <fcntl.h>
@@ -38,6 +40,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -46,9 +49,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
-#include <set>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -206,372 +207,7 @@ std::vector<std::string> json_objects(const char* p) {
   return out;
 }
 
-/* ================= PSTranslate 1:1 Text Hygiene, Dedup, Stability & Rolling Memory ================= */
-
-static unsigned next_cp(const std::string& s, size_t& i) {
-  unsigned char c = (unsigned char)s[i];
-  int n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
-  unsigned cp = n == 1 ? c : n == 2 ? (c & 0x1F) : n == 3 ? (c & 0x0F) : (c & 0x07);
-  for (int k = 1; k < n && i + k < s.size(); k++)
-    cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3F);
-  i += (size_t)n;
-  return cp;
-}
-
-static bool is_letter_cp(unsigned cp) {
-  return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') ||
-         (cp >= 0xC0 && cp <= 0x1EFF && cp != 0xD7 && cp != 0xF7);
-}
-
-static bool is_lower_cp(unsigned cp) {
-  if (cp >= 'a' && cp <= 'z') return true;
-  if (cp >= 0xE0 && cp <= 0xFE && cp != 0xF7) return true;
-  if (cp == 0x103 || cp == 0x111 || cp == 0x129 || cp == 0x169 || cp == 0x1A1 || cp == 0x1B0) return true;
-  if (cp >= 0x1EA1 && cp <= 0x1EF9 && (cp & 1) == 1) return true;
-  return false;
-}
-
-/* Fold Vietnamese accented letters to ASCII base letters (TextKit.Fold + OcrFuzzyDeduplicator). */
-static unsigned vi_base_cp(unsigned cp) {
-  if (cp >= 'A' && cp <= 'Z') return cp + 32;
-  switch (cp) {
-    case 0xC0: case 0xC1: case 0xC2: case 0xC3: case 0xE0: case 0xE1: case 0xE2: case 0xE3:
-    case 0x102: case 0x103:
-      return 'a';
-    case 0xC8: case 0xC9: case 0xCA: case 0xE8: case 0xE9: case 0xEA:
-      return 'e';
-    case 0xCC: case 0xCD: case 0xEC: case 0xED: case 0x128: case 0x129:
-      return 'i';
-    case 0xD2: case 0xD3: case 0xD4: case 0xD5: case 0xF2: case 0xF3: case 0xF4: case 0xF5:
-    case 0x1A0: case 0x1A1:
-      return 'o';
-    case 0xD9: case 0xDA: case 0xF9: case 0xFA: case 0x168: case 0x169: case 0x1AF: case 0x1B0:
-      return 'u';
-    case 0xDD: case 0xFD:
-      return 'y';
-    case 0x110: case 0x111:
-      return 'd';
-    default: break;
-  }
-  if (cp >= 0x1EA0 && cp <= 0x1EB7) return 'a';
-  if (cp >= 0x1EB8 && cp <= 0x1EC7) return 'e';
-  if (cp >= 0x1EC8 && cp <= 0x1ECB) return 'i';
-  if (cp >= 0x1ECC && cp <= 0x1EE3) return 'o';
-  if (cp >= 0x1EE4 && cp <= 0x1EF1) return 'u';
-  if (cp >= 0x1EF2 && cp <= 0x1EF9) return 'y';
-  return cp;
-}
-
-static std::string collapse_spaces(const std::string& s) {
-  std::string out;
-  out.reserve(s.size());
-  bool sp = true;
-  for (char c : s) {
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-      if (!sp) { out += ' '; sp = true; }
-    } else {
-      out += c;
-      sp = false;
-    }
-  }
-  if (!out.empty() && out.back() == ' ') out.pop_back();
-  return out;
-}
-
-/* LineHygiene.IsStray / LooksHalfDrawn / WithoutStray / LooksLikeSign */
-static bool is_stray_cp(unsigned cp) {
-  if (cp < 0x80) {
-    const char* stray = "<>{}|\\^~`=_#@*";
-    return strchr(stray, (int)cp) != nullptr;
-  }
-  if (cp == 0x2022 || cp == 0xB7 || cp == 0x25E6 || cp == 0x25AA || cp == 0x25A0 ||
-      cp == 0x25A1 || cp == 0x25CF || cp == 0x25CB || cp == 0x25C6 || cp == 0x25C7 ||
-      cp == 0xA4 || cp == 0xA6 || cp == 0xA7 || cp == 0xA8 || cp == 0xAC || cp == 0xA9 ||
-      cp == 0xAE || cp == 0xB0 || cp == 0xB1 || cp == 0xB6 || cp == 0xD7 || cp == 0xF7) {
-    return true;
-  }
-  return false;
-}
-
-static bool looks_half_drawn(const std::string& text) {
-  int stray = 0, words = 0;
-  bool in_w = false;
-  for (size_t i = 0; i < text.size();) {
-    unsigned cp = next_cp(text, i);
-    if (is_stray_cp(cp)) stray++;
-    if (is_letter_cp(cp)) { if (!in_w) { in_w = true; words++; } }
-    else if (cp == ' ' || cp == '\n' || cp == '\t') in_w = false;
-  }
-  if (stray >= 2) return true;
-  if (stray >= 1 && words <= 4) return true;
-  return false;
-}
-
-static std::string without_stray(const std::string& text) {
-  std::string out;
-  out.reserve(text.size());
-  for (size_t i = 0; i < text.size();) {
-    size_t s0 = i;
-    unsigned cp = next_cp(text, i);
-    if (!is_stray_cp(cp)) out.append(text, s0, i - s0);
-  }
-  return collapse_spaces(out);
-}
-
-/* LineHygiene.LooksLikeSign: ALL-CAPS 1-3 word HUD labels like "NGỒI", "MỞ", "CHỌN". */
-static bool looks_like_sign(const std::string& text) {
-  if (text.empty() || text.find('!') != std::string::npos || text.find('?') != std::string::npos)
-    return false;
-  int letters = 0, lowers = 0, words = 0;
-  bool in_w = false;
-  for (size_t i = 0; i < text.size();) {
-    unsigned cp = next_cp(text, i);
-    if (is_letter_cp(cp)) {
-      letters++;
-      if (is_lower_cp(cp)) lowers++;
-      if (!in_w) { in_w = true; words++; }
-    } else if (cp == ' ' || cp == '\n' || cp == '\t') {
-      in_w = false;
-    }
-  }
-  if (letters == 0 || (double)lowers > (double)letters * 0.2) return false;
-  return words > 0 && words <= 3;
-}
-
-static bool ends_sentence(const std::string& s) {
-  size_t end = s.size();
-  while (end > 0 && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\n' ||
-                     s[end - 1] == '"' || s[end - 1] == '\'' || s[end - 1] == ')' || s[end - 1] == ']'))
-    end--;
-  if (end == 0) return false;
-  char last = s[end - 1];
-  if (last == '.' || last == '!' || last == '?') return true;
-  /* UTF-8 ellipsis '…' (E2 80 A6) or right quotes '”' (E2 80 9D) */
-  if (end >= 3 && (unsigned char)s[end - 3] == 0xE2 && (unsigned char)s[end - 2] == 0x80 &&
-      ((unsigned char)s[end - 1] == 0xA6 || (unsigned char)s[end - 1] == 0x9D))
-    return true;
-  return false;
-}
-
-static int count_letter_words(const std::string& s) {
-  int words = 0;
-  bool in_w = false, has_l = false;
-  for (size_t i = 0; i < s.size();) {
-    unsigned cp = next_cp(s, i);
-    if (cp == ' ' || cp == '\t' || cp == '\n') {
-      if (in_w && has_l) words++;
-      in_w = false; has_l = false;
-    } else {
-      in_w = true;
-      if (is_letter_cp(cp)) has_l = true;
-    }
-  }
-  if (in_w && has_l) words++;
-  return words;
-}
-
-/* Normalized comparison key: lowercase folded alphanumeric (matches OcrFuzzyDeduplicator.Normalize). */
-static std::string fuzzy_norm(const std::string& s) {
-  std::string out;
-  out.reserve(s.size());
-  for (size_t i = 0; i < s.size();) {
-    unsigned cp = vi_base_cp(next_cp(s, i));
-    if (cp == '!' || cp == '1' || cp == 'i' || cp == 'l' || cp == '|') { out += 'i'; continue; }
-    if (cp == '0' || cp == 'o') { out += 'o'; continue; }
-    if (cp == 'u' || cp == 'v') { out += 'u'; continue; }
-    if ((cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9')) out += (char)cp;
-  }
-  return out;
-}
-
-static std::string key_alnum(const std::string& s) {
-  std::string out;
-  out.reserve(s.size());
-  for (size_t i = 0; i < s.size();) {
-    unsigned cp = vi_base_cp(next_cp(s, i));
-    if ((cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9')) out += (char)cp;
-  }
-  return out;
-}
-
-static int levenshtein_ascii(const std::string& a, const std::string& b) {
-  if (a.size() > 500 || b.size() > 500) return a == b ? 0 : (int)std::max(a.size(), b.size());
-  std::vector<int> prev(b.size() + 1), cur(b.size() + 1);
-  for (size_t j = 0; j <= b.size(); j++) prev[j] = (int)j;
-  for (size_t i = 1; i <= a.size(); i++) {
-    cur[0] = (int)i;
-    for (size_t j = 1; j <= b.size(); j++) {
-      int sub = prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1);
-      cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, sub});
-    }
-    std::swap(prev, cur);
-  }
-  return prev[b.size()];
-}
-
-static double text_similarity(const std::string& a, const std::string& b) {
-  std::string ka = key_alnum(a), kb = key_alnum(b);
-  if (ka.empty() && kb.empty()) return 1.0;
-  if (ka.empty() || kb.empty()) return 0.0;
-  int d = levenshtein_ascii(ka, kb);
-  return 1.0 - (double)d / (double)std::max(ka.size(), kb.size());
-}
-
-static bool is_fuzzy_match(const std::string& t1, const std::string& t2) {
-  std::string a = fuzzy_norm(t1), b = fuzzy_norm(t2);
-  if (a == b) return true;
-  size_t mx = std::max(a.size(), b.size());
-  if (mx == 0) return true;
-  int d = levenshtein_ascii(a, b);
-  if (mx > 35) return d <= 3;
-  if (mx > 15) return d <= 2;
-  if (mx > 6)  return d <= 1;
-  return d == 0;
-}
-
-static double word_overlap(const std::string& a, const std::string& b) {
-  auto split_set = [](const std::string& s) {
-    std::set<std::string> st;
-    std::string w;
-    for (size_t i = 0; i < s.size();) {
-      unsigned cp = vi_base_cp(next_cp(s, i));
-      if ((cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9')) {
-        w += (char)cp;
-      } else {
-        if (w.size() >= 2) st.insert(w);
-        w.clear();
-      }
-    }
-    if (w.size() >= 2) st.insert(w);
-    return st;
-  };
-  auto sa = split_set(a), sb = split_set(b);
-  if (sa.size() < 4) return 0.0;
-  int hit = 0;
-  for (const auto& w : sa) if (sb.count(w)) hit++;
-  return (double)hit / (double)sa.size();
-}
-
-static bool is_same_line(const std::string& a, const std::string& b) {
-  return text_similarity(a, b) >= 0.80 || word_overlap(a, b) >= 0.80 || is_fuzzy_match(a, b);
-}
-
-/* Bigram Dice similarity (RollingSubtitleMemory.Similarity) */
-static double dice_similarity(const std::string& a, const std::string& b) {
-  if (a.size() < 2 || b.size() < 2) return a == b ? 1.0 : 0.0;
-  std::unordered_map<uint16_t, int> cnt;
-  for (size_t i = 0; i + 1 < a.size(); i++)
-    cnt[(uint16_t)(((unsigned char)a[i] << 8) | (unsigned char)a[i + 1])]++;
-  int hit = 0;
-  for (size_t i = 0; i + 1 < b.size(); i++) {
-    uint16_t bg = (uint16_t)(((unsigned char)b[i] << 8) | (unsigned char)b[i + 1]);
-    auto it = cnt.find(bg);
-    if (it != cnt.end() && it->second > 0) { hit++; it->second--; }
-  }
-  return (2.0 * hit) / (double)((a.size() - 1) + (b.size() - 1));
-}
-
-static bool grows(const std::string& before, const std::string& after) {
-  if (before.size() < 2 || after.size() <= before.size()) return false;
-  size_t pref = before.size() > 2 ? before.size() - 2 : 1;
-  return after.compare(0, pref, before, 0, pref) == 0;
-}
-
-/* RollingSubtitleMemory (PSTranslate.Core.Text.RollingSubtitleMemory) */
-struct RollingMemory {
-  struct Seen { std::string key; double at; };
-  std::vector<Seen> seen;
-
-  void prune(double now) {
-    seen.erase(std::remove_if(seen.begin(), seen.end(), [&](const Seen& s) {
-      return (now - s.at) > (s.key.size() < 4 ? 4000.0 : 30000.0);
-    }), seen.end());
-  }
-
-  void touch(const std::string& text, double now) {
-    prune(now);
-    if (seen.empty()) return;
-    size_t pos = 0;
-    while (pos <= text.size()) {
-      size_t nl = text.find('\n', pos);
-      std::string line = (nl == std::string::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
-      std::string k = key_alnum(line);
-      if (k.size() >= 2) {
-        for (auto& s : seen) {
-          bool match = (k.size() < 4) ? (s.key == k)
-              : ((double)k.size() >= (double)s.key.size() * 0.9 &&
-                 (double)s.key.size() >= (double)k.size() * 0.9 &&
-                 dice_similarity(k, s.key) >= 0.75);
-          if (match) { s.at = now; break; }
-        }
-      }
-      if (nl == std::string::npos) break;
-      pos = nl + 1;
-    }
-  }
-
-  /* Strip already-spoken prefix/suffix words & return only brand-new dialogue. */
-  std::string extract_new(const std::string& text, double now) {
-    prune(now);
-    std::vector<std::string> words;
-    size_t p = 0;
-    while (p < text.size()) {
-      while (p < text.size() && (text[p] == ' ' || text[p] == '\n' || text[p] == '\t')) p++;
-      if (p >= text.size()) break;
-      size_t q = p;
-      while (q < text.size() && text[q] != ' ' && text[q] != '\n' && text[q] != '\t') q++;
-      words.push_back(text.substr(p, q - p));
-      p = q;
-    }
-    if (words.empty()) return "";
-    auto longest_seen = [&](size_t start, size_t end, bool from_start) -> size_t {
-      size_t best = 0;
-      size_t len = end - start;
-      for (size_t i = 1; i <= len; i++) {
-        std::string joined;
-        size_t a = from_start ? start : (end - i);
-        size_t b = from_start ? (start + i) : end;
-        for (size_t k = a; k < b; k++) { if (k > a) joined += ' '; joined += words[k]; }
-        std::string k = key_alnum(joined);
-        if (k.size() >= 4) {
-          for (auto& s : seen) {
-            if (dice_similarity(k, s.key) >= 0.75) { s.at = now; best = i; break; }
-          }
-        }
-      }
-      return best;
-    };
-    size_t a = 0, b = words.size();
-    while (a < b) {
-      size_t n = longest_seen(a, b, true);
-      if (n == 0) break;
-      a += n;
-    }
-    if (a < b) {
-      size_t n = longest_seen(a, b, false);
-      b -= n;
-    }
-    if (a >= b) return "";
-    std::string fresh;
-    for (size_t k = a; k < b; k++) { if (k > a) fresh += ' '; fresh += words[k]; }
-    std::string fk = key_alnum(fresh);
-    if (fk.size() < 4) {
-      for (auto& s : seen) if (s.key == fk) { s.at = now; return ""; }
-    }
-    /* Drop trailing tail fragment of an already-spoken line */
-    for (const auto& s : seen) {
-      if (s.key.size() > fk.size() && fk.size() >= 4) {
-        std::string tail = s.key.substr(s.key.size() - fk.size());
-        if (dice_similarity(fk, tail) >= 0.75) return "";
-      }
-    }
-    bool trimmed = (a > 0 || b < words.size());
-    if (fk.size() < (trimmed ? 8u : 2u)) return "";
-    seen.push_back(Seen{fk, now});
-    if (seen.size() > 16) seen.erase(seen.begin(), seen.begin() + (seen.size() - 16));
-    return fresh;
-  }
-};
+using namespace tm_dialogue;
 
 std::string clean_field(const std::string& s) {
   std::string o = s;
@@ -593,7 +229,7 @@ struct Region {
 };
 
 struct Settings {
-  bool enabled = false;      /* master OCR + translation/narration toggle */
+  bool enabled = true;       /* master OCR + translation/narration toggle */
   bool debug = false;        /* show green OCR region box on TV */
   bool skip_speaker = true;  /* strip "Speaker: dialogue" prefix before speaking */
   bool tts_enabled = true;   /* read Vietnamese voiceover via HDMI audio */
@@ -602,14 +238,15 @@ struct Settings {
   bool sub_show_src = false; /* also show original English line above Vietnamese */
   int sub_size = 32;         /* TV subtitle font size (20..54) */
   int sub_y = 928;           /* TV subtitle Y position when !sub_cover */
-  int sub_bg = 78;           /* TV subtitle dark background opacity (0..100%) */
+  int sub_bg = 100;          /* TV subtitle black background opacity (0..100%) */
   std::string sub_color = "#FFFFFF";
   std::string voice;
   double speed = 1.0;
-  int volume = 80;
+  int volume = 100;
   double min_conf = 0.68;
   int stable_ms = 60;
   int hz = 30;
+  int tr_mode_on = TM_TR_HYBRID;  /* what to return to after "already Vietnamese" */
   TmTrConfig tr;
 };
 
@@ -667,124 +304,11 @@ struct LogEntry {
   float conf;
 };
 
-struct SubBox {
-  int x = 0, y = 0, w = 0, h = 0;
-};
-
-struct Runtime {  /* per region, mirrors PSTranslate LivePipeline + SubtitleStabilityTracker */
-  std::vector<uint8_t> last_sig;
-  double last_ocr_at = 0;
-  bool have_ocr = false;
-  std::string last_ocr_text;
-  float last_ocr_conf = 0;
-  SubBox last_box;
-  int half_drawn_count = 0;
-
-  /* SubtitleStabilityTracker.RegionState */
-  struct Recent { std::string text; double at; };
-  std::vector<Recent> recent;
-  std::string cand_key;
-  std::string cand_orig;
-  double cand_since = 0;
-  float cand_conf = 0;
-  int cand_count = 0;
-  std::string last_stable_key;
-
-  /* RollingSubtitleMemory */
-  RollingMemory rolling;
-
-  /* SpeechManager._lastSpoken (10s dedup window) */
-  std::string last_spoken_norm;
-  double last_spoken_at = 0;
-
-  void refresh_recent(const std::string& text, double now) {
-    for (auto& r : recent) {
-      if (now - r.at <= 3000.0 && is_same_line(text, r.text)) r.at = now;
-    }
-  }
-
-  bool should_speak(const std::string& text, double now) {
-    recent.erase(std::remove_if(recent.begin(), recent.end(), [&](const Recent& r) {
-      return now - r.at > 3000.0;
-    }), recent.end());
-    for (const auto& r : recent) {
-      if (is_same_line(text, r.text)) return false;
-    }
-    recent.push_back(Recent{text, now});
-    if (recent.size() > 8) recent.erase(recent.begin(), recent.begin() + (recent.size() - 8));
-    return true;
-  }
-
-  bool accept_at_once(const std::string& collapsed, const std::string& orig, double now, std::string& accepted_out) {
-    if (cand_conf < 0.90f || cand_key == last_stable_key) return false;
-    if (count_letter_words(collapsed) < 3 || !ends_sentence(collapsed)) return false;
-    if (!should_speak(collapsed, now)) return false;
-    last_stable_key = cand_key;
-    accepted_out = orig;
-    return true;
-  }
-
-  bool fast_accept_displaced(double now, std::string& accepted_out) {
-    if (cand_key.empty() || cand_key == last_stable_key) return false;
-    if (cand_conf >= 0.70f && cand_key.size() >= 3) {
-      std::string collapsed = collapse_spaces(cand_orig);
-      if (should_speak(collapsed, now)) {
-        last_stable_key = cand_key;
-        accepted_out = cand_orig;
-        return true;
-      }
-    }
-    return false;
-  }
-
-  std::vector<std::string> process_observation(const std::string& orig, float conf, double now, int stable_ms) {
-    std::vector<std::string> accepted;
-    std::string collapsed = collapse_spaces(orig);
-    std::string key = key_alnum(collapsed);
-    if (key.empty()) {
-      std::string disp;
-      if (fast_accept_displaced(now, disp)) accepted.push_back(disp);
-      cand_key.clear(); cand_orig.clear(); cand_count = 0; cand_conf = 0; last_stable_key.clear();
-      return accepted;
-    }
-    refresh_recent(collapsed, now);
-    if (cand_key.empty()) {
-      cand_key = key; cand_orig = orig; cand_since = now; cand_conf = conf; cand_count = 1;
-      std::string imm;
-      if (accept_at_once(collapsed, orig, now, imm)) accepted.push_back(imm);
-      return accepted;
-    }
-    if (grows(cand_key, key)) {
-      cand_key = key; cand_orig = orig; cand_since = now;
-      cand_conf = std::max(cand_conf, conf); cand_count = 1;
-      return accepted;
-    }
-    if (text_similarity(key, cand_key) >= 0.85) {
-      cand_count++;
-      cand_conf = std::max(cand_conf, conf);
-      if (count_letter_words(orig) >= count_letter_words(cand_orig)) cand_orig = orig;
-      double elapsed = now - cand_since;
-      double base_delay = std::max(60.0, std::min((double)stable_ms, 350.0));
-      double need = (cand_conf >= 0.85f && cand_count >= 2) ? std::min(150.0, base_delay) : std::max(250.0, base_delay);
-      if (elapsed >= need && key != last_stable_key) {
-        if (should_speak(collapsed, now)) {
-          last_stable_key = key;
-          accepted.push_back(cand_orig);
-        }
-      }
-      return accepted;
-    }
-    std::string disp;
-    if (fast_accept_displaced(now, disp)) accepted.push_back(disp);
-    cand_key = key; cand_orig = orig; cand_since = now; cand_conf = conf; cand_count = 1;
-    std::string imm;
-    if (accept_at_once(collapsed, orig, now, imm)) accepted.push_back(imm);
-    return accepted;
-  }
-};
-
 std::mutex g_mu;  /* guards everything below */
 Settings g_set;
+// Keep existing credentials on disk for rollback. Never expose them to the
+// translation worker, the web UI or the state endpoint.
+std::string g_legacy_ini;
 std::vector<Region> g_regions;
 std::deque<LogEntry> g_log;
 std::string g_title;        /* running game, "" on the home screen */
@@ -794,7 +318,7 @@ bool g_editing = false;
 unsigned g_regions_gen = 1;
 unsigned g_qr_seq = 0;      /* bumped when phone/web asks to re-show QR on TV */
 float g_det_ms = 0, g_rec_ms = 0;
-volatile int g_quit = 0;
+std::atomic<bool> g_quit{false};
 int g_server_fd = -1;
 
 /* Active translated subtitle displayed on PS5 TV (polled via /api/tm/overlay.txt) */
@@ -808,17 +332,72 @@ struct ActiveSub {
   double expires_at = 0;
 } g_sub;
 
-/* Async translation job queue so online AI never blocks 30 Hz OCR watch_thread */
+/* Async translation job queue so model inference never blocks the OCR watch thread */
 struct PendingTrJob {
   int reg_idx = 0;
   std::string raw_acc;
   std::string fresh;
   float conf = 0.0f;
   SubBox box;
+  unsigned generation;
+  unsigned speech_epoch;
 };
-std::mutex g_job_mu;
+unsigned g_speech_epoch = 0;
+unsigned g_translation_overflow = 0;
+bool g_tts_loading = true;
+bool g_starting = true;     /* text reader and voices are still loading */
+bool g_installing = false;  /* new data is being checked after an update */
+bool g_live = false;        /* the running game shows moving pictures */
+bool g_ready_pending = false;
+bool g_settings_saved = true;
+
+/* A short message for the TV. The overlay owns the words and the language. */
+struct Notice {
+  unsigned seq = 0;
+  double at = 0;
+  const char* code = "";
+  int packs = 0, saved = 0;
+} g_notice;
+bool g_release_requested = false;
+bool g_preload_requested = false;
+SpokenGuard g_spoken;
 std::condition_variable g_job_cv;
 std::deque<PendingTrJob> g_jobs;
+
+tm_mode::Switches switches_locked() {
+  return {g_set.enabled, g_set.tts_enabled, g_set.sub_enabled, g_set.tr.mode, g_set.tr_mode_on};
+}
+
+void set_switches_locked(const tm_mode::Switches& sw) {
+  g_set.enabled = sw.enabled;
+  g_set.tts_enabled = sw.speak;
+  g_set.sub_enabled = sw.subtitles;
+  g_set.tr.mode = sw.translate;
+  g_set.tr_mode_on = sw.translate_on;
+}
+
+bool working_locked() { return tm_mode::current(switches_locked()) != tm_mode::Off; }
+bool speaks_locked() { return working_locked() && g_set.tts_enabled; }
+bool uses_ai_locked() { return working_locked() && g_set.tr.mode == TM_TR_HYBRID; }
+
+void notify_locked(const char* code, int packs = 0, int saved = 0) {
+  g_notice = Notice{g_notice.seq + 1, now_ms(), code, packs, saved};
+}
+
+// g_mu serializes publishing, cancelling and the final post-translation check.
+void reset_dialogue_locked() {
+  ++g_regions_gen;
+  g_jobs.clear();
+  g_sub = {};
+  tm_tts_stop();
+}
+
+// `source` is the line as the game shows it.
+void narrate_locked(const std::string& text, const std::string& source) {
+  if (!g_set.tts_enabled || (!g_tts_loading && !tm_tts_ready()) || text.empty()) return;
+  if (g_spoken.repeats(source, now_ms())) return;
+  tm_tts_say(text.c_str(), g_set.voice.c_str(), (float)g_set.speed, g_set.volume, 2);
+}
 
 /* ------------------------------------------------------------- logging */
 
@@ -842,8 +421,7 @@ extern "C" void tm_log(const char* fmt, ...) {
   vsnprintf(msg, sizeof msg, fmt, ap);
   va_end(ap);
   fprintf(f, "[%02d:%02d:%02d] %s\n", tmv.tm_hour, tmv.tm_min, tmv.tm_sec, msg);
-  fflush(f);
-  fsync(fileno(f));
+  // fclose flushes the log. A synchronous disk barrier stalls speech workers.
   fclose(f);
   klog_printf("[thuyetminh] %s\n", msg);
 }
@@ -856,39 +434,53 @@ std::string profile_path(const std::string& name) {
   return std::string(TM_ROOT "/profiles/") + name + ".ini";
 }
 
-void save_settings_locked() {
+/* Every change is on disk before it is confirmed. */
+bool save_settings_locked() {
   mkdir(TM_ROOT, 0777);
-  FILE* f = fopen(TM_ROOT "/config.ini", "w");
-  if (!f) return;
   auto one_line = [](std::string s) {
     for (char& c : s) if (c == '\r' || c == '\n') c = ' ';
     return s;
   };
-  fprintf(f, "# Thuyet Minh & Dich Game PS5 settings\n"
-             "enabled=%d\ndebug=%d\nskip_speaker=%d\n"
-             "tts_enabled=%d\nsub_enabled=%d\nsub_cover=%d\nsub_show_src=%d\n"
-             "sub_size=%d\nsub_y=%d\nsub_bg=%d\nsub_color=%s\n"
-             "voice=%s\nspeed=%.2f\nvolume=%d\nmin_conf=%.2f\nstable_ms=%d\nhz=%d\n"
-             "tr_mode=%d\ntr_provider=%s\ntr_catalog_id=%s\n"
-             "gemini_key=%s\ngemini_model=%s\n"
-             "groq_key=%s\ngroq_model=%s\n"
-             "custom_endpoint=%s\ncustom_key=%s\ncustom_model=%s\n"
-             "extra_prompt=%s\n",
-          g_set.enabled ? 1 : 0, g_set.debug ? 1 : 0, g_set.skip_speaker ? 1 : 0,
-          g_set.tts_enabled ? 1 : 0, g_set.sub_enabled ? 1 : 0, g_set.sub_cover ? 1 : 0, g_set.sub_show_src ? 1 : 0,
-          g_set.sub_size, g_set.sub_y, g_set.sub_bg, one_line(g_set.sub_color).c_str(),
-          one_line(g_set.voice).c_str(), g_set.speed, g_set.volume, g_set.min_conf, g_set.stable_ms, g_set.hz,
-          g_set.tr.mode, one_line(g_set.tr.provider).c_str(), one_line(g_set.tr.catalog_id).c_str(),
-          one_line(g_set.tr.gemini_key).c_str(), one_line(g_set.tr.gemini_model).c_str(),
-          one_line(g_set.tr.groq_key).c_str(), one_line(g_set.tr.groq_model).c_str(),
-          one_line(g_set.tr.custom_endpoint).c_str(), one_line(g_set.tr.custom_key).c_str(),
-          one_line(g_set.tr.custom_model).c_str(), one_line(g_set.tr.extra_prompt).c_str());
-  fclose(f);
+  std::string o = "# Thuyet Minh & Dich Game PS5 settings\n";
+  auto num = [&](const char* key, int v) { o += std::string(key) + "=" + std::to_string(v) + "\n"; };
+  auto real = [&](const char* key, double v) {
+    char b[64];
+    snprintf(b, sizeof b, "%s=%.2f\n", key, v);
+    o += b;
+  };
+  auto text = [&](const char* key, const std::string& v) { o += std::string(key) + "=" + one_line(v) + "\n"; };
+  num("enabled", g_set.enabled);
+  num("debug", g_set.debug);
+  num("skip_speaker", g_set.skip_speaker);
+  num("tts_enabled", g_set.tts_enabled);
+  num("sub_enabled", g_set.sub_enabled);
+  num("sub_cover", g_set.sub_cover);
+  num("sub_show_src", g_set.sub_show_src);
+  num("sub_size", g_set.sub_size);
+  num("sub_y", g_set.sub_y);
+  num("sub_bg", g_set.sub_bg);
+  text("sub_color", g_set.sub_color);
+  text("voice", g_set.voice);
+  real("speed", g_set.speed);
+  num("volume", g_set.volume);
+  real("min_conf", g_set.min_conf);
+  num("stable_ms", g_set.stable_ms);
+  num("hz", g_set.hz);
+  num("tr_mode", g_set.tr.mode);
+  num("tr_mode_on", g_set.tr_mode_on);
+  text("tr_provider", "local");
+  num("tr_style", g_set.tr.style);
+  text("tr_catalog_id", g_set.tr.catalog_id);
+  text("extra_prompt", g_set.tr.extra_prompt);
+  g_settings_saved = tm_replace_file(TM_ROOT "/config.ini", o + g_legacy_ini);
+  if (!g_settings_saved) tm_log("không lưu được config.ini (errno %d)", errno);
+  return g_settings_saved;
 }
 
 void load_settings_locked() {
   FILE* f = fopen(TM_ROOT "/config.ini", "r");
   if (!f) return;
+  bool knows_mode_on = false;
   char line[2048];
   while (fgets(line, sizeof line, f)) {
     char* eq = strchr(line, '=');
@@ -909,23 +501,25 @@ void load_settings_locked() {
     else if (!strcmp(line, "sub_color") && v[0] == '#') g_set.sub_color = v;
     else if (!strcmp(line, "voice")) g_set.voice = v;
     else if (!strcmp(line, "speed")) g_set.speed = atof(v);
-    else if (!strcmp(line, "volume")) g_set.volume = atoi(v);
+    else if (!strcmp(line, "volume")) g_set.volume = std::clamp(atoi(v), 0, tm_voice::max_volume);
     else if (!strcmp(line, "min_conf")) g_set.min_conf = atof(v);
-    else if (!strcmp(line, "stable_ms")) g_set.stable_ms = atoi(v);
+    else if (!strcmp(line, "stable_ms")) g_set.stable_ms = std::clamp(atoi(v), 0, 350);
     else if (!strcmp(line, "hz")) g_set.hz = atoi(v);
     else if (!strcmp(line, "tr_mode")) g_set.tr.mode = std::max(0, std::min(atoi(v), 2));
-    else if (!strcmp(line, "tr_provider") && v[0]) g_set.tr.provider = v;
+    else if (!strcmp(line, "tr_mode_on")) { g_set.tr_mode_on = std::clamp(atoi(v), 1, 2); knows_mode_on = true; }
+    else if (!strcmp(line, "tr_style")) g_set.tr.style = std::clamp(atoi(v), 0, 3);
     else if (!strcmp(line, "tr_catalog_id")) g_set.tr.catalog_id = v;
-    else if (!strcmp(line, "gemini_key")) g_set.tr.gemini_key = v;
-    else if (!strcmp(line, "gemini_model") && v[0]) g_set.tr.gemini_model = v;
-    else if (!strcmp(line, "groq_key")) g_set.tr.groq_key = v;
-    else if (!strcmp(line, "groq_model") && v[0]) g_set.tr.groq_model = v;
-    else if (!strcmp(line, "custom_endpoint")) g_set.tr.custom_endpoint = v;
-    else if (!strcmp(line, "custom_key")) g_set.tr.custom_key = v;
-    else if (!strcmp(line, "custom_model") && v[0]) g_set.tr.custom_model = v;
+    else if (!strncmp(line, "gemini_", 7) || !strncmp(line, "groq_", 5) || !strncmp(line, "custom_", 7))
+      g_legacy_ini += std::string(line) + "=" + v + "\n";
     else if (!strcmp(line, "extra_prompt")) g_set.tr.extra_prompt = v;
   }
   fclose(f);
+  if (knows_mode_on) return;
+  /* Older versions switched subtitles off for games in Vietnamese and forgot
+   * what was set before. */
+  if (g_set.tr.mode) g_set.tr_mode_on = g_set.tr.mode;
+  else g_set.sub_enabled = true;
+  if (g_set.sub_bg == 78) g_set.sub_bg = 100;   /* the old default let the game shine through */
 }
 
 void clamp_region(Region& r) {
@@ -937,18 +531,17 @@ void clamp_region(Region& r) {
   if (r.name.size() > 60) r.name.resize(60);
 }
 
-void save_regions_locked() {
+bool save_regions_locked() {
   mkdir(TM_ROOT, 0777);
   mkdir(TM_ROOT "/profiles", 0777);
-  FILE* f = fopen(profile_path(g_profile).c_str(), "w");
-  if (!f) return;
-  fprintf(f, "# Thuyet Minh PS5 regions for %s\n", g_profile.c_str());
-  if (!g_profile_catalog_id.empty())
-    fprintf(f, "catalog_id=%s\n", clean_field(g_profile_catalog_id).c_str());
-  for (const Region& r : g_regions)
-    fprintf(f, "region=%d|%d|%d|%d|%d|%s\n", r.on ? 1 : 0, r.x, r.y, r.w, r.h,
-            clean_field(r.name).c_str());
-  fclose(f);
+  std::string o = "# Thuyet Minh PS5 regions for " + g_profile + "\n";
+  if (!g_profile_catalog_id.empty()) o += "catalog_id=" + clean_field(g_profile_catalog_id) + "\n";
+  for (const Region& r : g_regions) {
+    char b[96];
+    snprintf(b, sizeof b, "region=%d|%d|%d|%d|%d|", r.on ? 1 : 0, r.x, r.y, r.w, r.h);
+    o += b + clean_field(r.name) + "\n";
+  }
+  return tm_replace_file(profile_path(g_profile), o);
 }
 
 bool load_regions_locked(const std::string& name) {
@@ -978,17 +571,20 @@ bool load_regions_locked(const std::string& name) {
   if (out.empty()) return false;
   g_regions = out;
   g_profile_catalog_id = bound_cat;
-  g_regions_gen++;
   return true;
 }
 
-/* Switch to the profile of `title` ("" = home screen -> default). */
-void use_profile_locked(const std::string& title) {
+/* Switch to the profile of `title` ("" = home screen -> default). Returns the
+ * forced pack id for tm_tr_set_active_game(), which may read a large file and
+ * must run without g_mu. */
+std::string use_profile_locked(const std::string& title) {
   std::string want = title.empty() ? "default" : title;
   bool changed = (want != g_profile || g_regions.empty());
   if (changed) {
+    reset_dialogue_locked();
     g_profile = want;
     g_profile_catalog_id.clear();
+    g_regions.clear();
     if (!load_regions_locked(want)) {
       /* Auto-load preset regions from ps5tiengviet catalog if TITLE_ID matches! */
       std::string matched_id = tm_tr_match_title_id(title);
@@ -1006,14 +602,11 @@ void use_profile_locked(const std::string& title) {
         if (want != "default") load_regions_locked("default");
         if (g_regions.empty()) g_regions.push_back(Region());
       }
-      g_regions_gen++;
     }
     tm_log("profile %s (cat='%s'): %zu vùng", g_profile.c_str(), g_profile_catalog_id.c_str(), g_regions.size());
   }
-  std::string forced = !g_set.tr.catalog_id.empty() && g_set.tr.catalog_id != "auto"
-                           ? g_set.tr.catalog_id
-                           : g_profile_catalog_id;
-  tm_tr_set_active_game(title, forced);
+  return !g_set.tr.catalog_id.empty() && g_set.tr.catalog_id != "auto" ? g_set.tr.catalog_id
+                                                                       : g_profile_catalog_id;
 }
 
 /* ------------------------------------------------------- game detection */
@@ -1049,10 +642,7 @@ std::string find_game_title() {
 
 /* ------------------------------------------------------- the watch loop */
 
-/* PSTranslate LivePipeline.RegionSignature + SamePicture adapted for PS5
- * HDR/SDR sRGB luma: stride 2x2 sample; compares bright-text pixels (> 130)
- * with max(2, N/2000) tolerance -> 0 ms pre-OCR delay on subtitle change,
- * 0% wasted OCR while static over moving dark 3D backgrounds! */
+/* A 2x2 sample grid is enough to detect most bright subtitle changes. */
 void take_region_sig(const uint8_t* luma, const Region& r, std::vector<uint8_t>& out, int* range_out) {
   int sw = (r.w + 1) / 2, sh = (r.h + 1) / 2;
   out.resize((size_t)sw * sh);
@@ -1073,9 +663,11 @@ void take_region_sig(const uint8_t* luma, const Region& r, std::vector<uint8_t>&
 bool same_picture(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
   if (a.size() != b.size() || a.empty()) return false;
   int diff = 0;
-  int lim = std::max(4, (int)(a.size() / 1200));
+  int lim = std::clamp((int)(a.size() / 1600), 4, 36);
   for (size_t i = 0; i < a.size(); i++) {
-    if ((a[i] > 195) != (b[i] > 195) && ++diff > lim) return false;
+    bool bright = (a[i] > 195) != (b[i] > 195);
+    bool contrast = ((a[i] > 130) != (b[i] > 130)) && std::abs((int)a[i] - b[i]) > 56;
+    if ((bright || contrast) && ++diff > lim) return false;
   }
   return true;
 }
@@ -1099,29 +691,51 @@ void set_tv_subtitle_locked(int reg_idx, const std::string& vi, const std::strin
   g_sub.expires_at = now + hold;
 }
 
+/* A paused scene or a slow line keeps its translation for as long as the
+ * original stays on screen. An expired or cleared subtitle never comes back. */
+void hold_tv_subtitle_locked(int reg_idx, const Runtime& R, double now) {
+  if (g_sub.vi.empty() || g_sub.reg_idx != reg_idx || now >= g_sub.expires_at) return;
+  if (g_sub.expires_at < now + 1500.0 && R.still_shows(g_sub.src)) g_sub.expires_at = now + 1500.0;
+}
+
 void* translate_worker_thread(void*) {
+  tm_thread_background();
   while (!g_quit) {
     PendingTrJob job;
-    {
-      std::unique_lock<std::mutex> lk(g_job_mu);
-      g_job_cv.wait_for(lk, std::chrono::milliseconds(400), [] { return !g_jobs.empty() || g_quit; });
-      if (g_quit) break;
-      if (g_jobs.empty()) continue;
-      /* Keep at most 2 newest lines queued so rapid cutscene dialogue never lags behind */
-      while (g_jobs.size() > 2) g_jobs.pop_front();
-      job = std::move(g_jobs.front());
-      g_jobs.pop_front();
-    }
-
     Settings set;
     {
-      std::lock_guard<std::mutex> g(g_mu);
+      std::unique_lock<std::mutex> lk(g_mu);
+      g_job_cv.wait_for(lk, std::chrono::milliseconds(400), [] { return !g_jobs.empty() || g_release_requested || g_preload_requested || g_quit; });
+      if (g_quit) break;
+      if (g_release_requested) {
+        g_release_requested = false;
+        lk.unlock();
+        tm_mt_release();
+        continue;
+      }
+      if (g_preload_requested) {
+        g_preload_requested = false;
+        lk.unlock();
+        tm_mt_preload();
+        continue;
+      }
+      if (g_jobs.empty()) continue;
+      job = std::move(g_jobs.front());
+      g_jobs.pop_front();
       set = g_set;
     }
 
     TmTrResult res;
-    tm_tr_translate(job.fresh, set.tr, true, &res);
-    std::string final_vi = res.text.empty() ? job.fresh : res.text;
+    tm_tr_translate(job.fresh, set.tr, true, &res, job.conf >= tm_saved::min_conf);
+    if (!res.ok || res.text.empty()) {
+      std::lock_guard<std::mutex> g(g_mu);
+      if (job.generation == g_regions_gen && g_set.enabled) {
+        g_sub = {};
+        add_log_locked(job.reg_idx, "", job.fresh, res.source, job.conf);
+      }
+      continue;
+    }
+    std::string final_vi = std::move(res.text);
     std::string eng_tag = res.source.empty() ? "orig" : res.source;
 
     /* If the game screen had no speaker label (e.g. speaker names OFF in God of War),
@@ -1133,11 +747,16 @@ void* translate_worker_thread(void*) {
 
     {
       std::lock_guard<std::mutex> g(g_mu);
+      if (job.generation != g_regions_gen || !g_set.enabled) continue;
+      /* A name or sign the model leaves as it is: the game shows it already. */
+      const bool useful = !res.same || count_letter_words(final_vi) > 2;
+      if (useful && job.speech_epoch == g_speech_epoch)
+        narrate_locked(g_set.skip_speaker ? strip_speaker_prefix(final_vi) : final_vi, job.fresh);
       add_log_locked(job.reg_idx, final_vi,
                      (res.translated && job.fresh != final_vi) ? job.fresh : "",
                      eng_tag, job.conf);
       /* Only render TV subtitle overlay when text was actually translated (never duplicate already-Vietnamese game text) */
-      if (set.sub_enabled && set.tr.mode != TM_TR_OFF && res.translated && !final_vi.empty()) {
+      if (useful && g_set.sub_enabled && set.tr.mode != TM_TR_OFF && res.translated && !final_vi.empty()) {
         set_tv_subtitle_locked(job.reg_idx, final_vi, job.fresh, eng_tag, job.box);
       } else if (set.tr.mode == TM_TR_OFF) {
         g_sub.expires_at = 0;
@@ -1147,11 +766,6 @@ void* translate_worker_thread(void*) {
     tm_log("dịch [%s|%.1fms] %.2f: %s => %s",
            eng_tag.c_str(), res.elapsed_ms, job.conf, job.fresh.c_str(), final_vi.c_str());
 
-    if (set.tts_enabled && tm_tts_ready() && !final_vi.empty()) {
-      std::string tts_vi = set.skip_speaker ? strip_speaker_prefix(final_vi) : final_vi;
-      if (tts_vi.empty()) tts_vi = final_vi;
-      tm_tts_say(tts_vi.c_str(), set.voice.c_str(), (float)set.speed, set.volume, 0);
-    }
   }
   return nullptr;
 }
@@ -1192,38 +806,90 @@ std::string ocr_text(const uint8_t* pix, int w, int h, int pitch, double min_con
   return text;
 }
 
+/* What the engine is doing, in the order a player would care about. */
+const char* stage_locked(const TmTrStats& trs) {
+  if (g_installing) return "install";
+  if (g_starting) return "start";
+  if (!tm_ocr_ready()) return "no_ocr";
+  if (!working_locked()) return "off";
+  if (trs.pack_loading) return "pack";
+  if (uses_ai_locked() && (tm_mt_load_failed() || !tm_mt_model_exists())) return "no_ai";
+  if (g_title.empty()) return "home";
+  if (!g_live) return "wait";
+  if (uses_ai_locked() && (g_preload_requested || tm_mt_loading())) return "ai";
+  if (speaks_locked() && tm_tts_loading()) return "voice";
+  return "ready";
+}
+
+/* Tell the player once per game when lines will be read and translated. */
+void announce_ready() {
+  const TmTrStats trs = tm_tr_stats();
+  std::lock_guard<std::mutex> g(g_mu);
+  if (!g_ready_pending) return;
+  const std::string stage = stage_locked(trs);
+  if (stage != "ready" && stage != "no_ai" && stage != "no_ocr") return;
+  g_ready_pending = false;
+  notify_locked(stage == "ready" ? (g_set.tr.mode ? "ready" : "ready_vi") : stage == "no_ai" ? "no_ai" : "no_ocr",
+                trs.active_viethoa_lines, trs.active_cache_lines);
+}
+
 void* watch_thread(void*) {
   std::vector<Runtime> rt;
   std::vector<std::vector<uint8_t>> crops;
   unsigned gen = 0;
   double next_title = 0;
+  LiveGate gate;
+  int title_misses = 0;
+  useconds_t grab_wait = 500000;
+  tm_thread_background();
   while (!g_quit) {
     double t0 = now_ms();
 
     if (t0 >= next_title) {
-      next_title = t0 + 2000;
+      next_title = t0 + 1000;
       std::string title = find_game_title();
-      std::lock_guard<std::mutex> g(g_mu);
+      std::string forced;
+      std::unique_lock<std::mutex> g(g_mu);
+      /* One failed process query is not a closed game. */
+      if (!title.empty()) title_misses = 0;
+      else if (!g_title.empty() && ++title_misses < 3) title = g_title;
       if (title != g_title) {
+        gate.reset(t0);
+        grab_wait = 500000;
         tm_log("game: '%s' -> '%s'", g_title.c_str(), title.c_str());
         g_title = title;
+        g_live = false;
+        g_ready_pending = !title.empty();
+        if (!title.empty() && working_locked()) notify_locked("loading");
         /* Auto-switch to the newly launched PS5 game's own VietHoa pack if TitleID matches! */
         if (!title.empty()) {
           std::string matched = tm_tr_match_title_id(title);
           if (!matched.empty() && g_set.tr.catalog_id != "auto" && g_set.tr.catalog_id != matched) {
             g_set.tr.catalog_id = "auto";
+            save_settings_locked();
           }
+        } else {
+          /* Hand the memory of the models back; the next game loads them again. */
+          tm_tts_release();
+          g_release_requested = true;
+          g_preload_requested = false;
+          g_job_cv.notify_one();
         }
       }
-      use_profile_locked(g_title);
+      forced = use_profile_locked(g_title);
+      g.unlock();
+      tm_tr_set_active_game(title, forced);
+      announce_ready();
     }
 
     std::vector<Region> regs;
     Settings set;
+    bool working;
     {
       std::lock_guard<std::mutex> g(g_mu);
       regs = g_regions;
       set = g_set;
+      working = working_locked();
       if (gen != g_regions_gen) {
         gen = g_regions_gen;
         rt.assign(regs.size(), Runtime());
@@ -1233,7 +899,7 @@ void* watch_thread(void*) {
     int y0 = TM_H, y1 = 0;
     for (const Region& r : regs)
       if (r.on) { any = true; y0 = std::min(y0, r.y); y1 = std::max(y1, r.y + r.h); }
-    if (!set.enabled || !any || !tm_ocr_ready()) {
+    if (!working || !any || !tm_ocr_ready() || g_title.empty() || !gate.settled(t0)) {
       usleep(200000);
       continue;
     }
@@ -1245,7 +911,23 @@ void* watch_thread(void*) {
     tm_cap_lock();
     if (tm_cap_grab_rows(y0, y1) != 0) {
       tm_cap_unlock();
-      usleep(500000);
+      /* Searching for the buffer walks another process's memory: ease off. */
+      usleep(grab_wait);
+      grab_wait = std::min<useconds_t>(grab_wait * 2, 3000000);
+      continue;
+    }
+    grab_wait = 500000;
+    if (!gate.live) {
+      const bool live = gate.feed(tm_cap_frame_seq());
+      tm_cap_unlock();
+      if (live) {
+        std::lock_guard<std::mutex> g(g_mu);
+        g_live = true;
+        if (speaks_locked()) tm_tts_prepare(g_set.voice.c_str());
+        g_preload_requested = uses_ai_locked();
+        g_job_cv.notify_one();
+      }
+      usleep(100000);
       continue;
     }
     const uint8_t* luma = tm_cap_luma();
@@ -1255,13 +937,10 @@ void* watch_thread(void*) {
       Runtime& R = rt[i];
       int luma_range = 0;
       take_region_sig(luma, regs[i], cur_sig, &luma_range);
-      /* While TTS is actively synthesizing on ORT, throttle OCR checks to 4 Hz
-       * so TTS keeps ~95% CPU and runs 2.5x faster during live 3D gameplay! */
-      bool tts_busy = tm_tts_synthesizing() != 0;
-      bool throttled = tts_busy && R.have_ocr && (t0 - R.last_ocr_at) < 250.0;
-      if (throttled || (R.have_ocr && (t0 - R.last_ocr_at) < 1000.0 && same_picture(R.last_sig, cur_sig))) {
-        /* Exact PSTranslate cache hit: reuse cached OCR result (0 ms CPU!) so
-         * SubtitleStabilityTracker still advances its stability clock. */
+      auto action = sample_action(R.have_ocr, same_picture(R.last_sig, cur_sig),
+                                  tm_tts_synthesizing(), t0 - R.last_ocr_at, R.ocr_cost_ms);
+      if (action == Sample::Wait) continue;
+      if (action == Sample::Reuse) {
         todo_reuse.push_back((int)i);
       } else {
         R.last_sig = cur_sig;
@@ -1296,8 +975,7 @@ void* watch_thread(void*) {
        * when translation is ON, short English menu/HUD items like "NEW STORY", "CONTINUE" SHOULD be translated! */
       if (!text.empty() && set.tr.mode == TM_TR_OFF && looks_like_sign(text)) text.clear();
 
-      std::vector<PendingTrJob> new_jobs;
-      std::vector<std::string> direct_vi_tts;
+      bool queued = false;
       {
         std::lock_guard<std::mutex> g(g_mu);
         if (gen != g_regions_gen || i >= (int)g_regions.size()) return;
@@ -1312,48 +990,34 @@ void* watch_thread(void*) {
             (now - g_sub.shown_at) >= 1800.0) {
           g_sub.expires_at = std::min(g_sub.expires_at, now + 350.0);
         }
-        if (!text.empty()) R.rolling.touch(text, now);
         auto accepted = R.process_observation(text, conf, now, set.stable_ms);
-        for (const std::string& acc : accepted) {
+        hold_tv_subtitle_locked(i, R, now);
+        for (const auto& [acc, sure] : accepted) {
           std::string cleaned = set.skip_speaker ? strip_speaker_prefix(acc) : acc;
           std::string fresh = R.rolling.extract_new(cleaned, now);
           if (fresh.empty()) continue;
           /* Filter 1-2 char non-word noise, while allowing valid short menu words ("Continue", "Options") */
-          if (count_letter_words(fresh) == 0 || (fresh.size() < 3 && !ends_sentence(fresh))) continue;
-          if (set.tr.mode != TM_TR_OFF && tm_tr_is_fragment_of_recent(fresh)) continue;
-          std::string norm = fuzzy_norm(fresh);
-          if (!norm.empty() && !R.last_spoken_norm.empty() &&
-              (now - R.last_spoken_at) < 10000.0 &&
-              (norm == R.last_spoken_norm || is_fuzzy_match(fresh, R.last_spoken_norm))) {
-            continue;
-          }
-          R.last_spoken_norm = norm;
-          R.last_spoken_at = now;
+          if (count_letter_words(fresh) == 0 || (fresh.size() < 3 && !ends_sentence(fresh)) ||
+              is_lone_letter(fresh)) continue;
+          // Fresh rolling words and short replies may legitimately occur in
+          // the previous translation. Only reject incomplete, uncertain text.
+          if (set.tr.mode != TM_TR_OFF && sure < .90f && !ends_sentence(fresh) &&
+              fresh == cleaned && tm_tr_is_fragment_of_recent(fresh)) continue;
           if (set.tr.mode == TM_TR_OFF) {
-            /* Zero-queue 0.00ms fast-path for Vietnamese-ready games! */
+            // Vietnamese subtitles bypass the translation worker.
             g_sub.expires_at = 0;
-            add_log_locked(i, fresh, "", "vi_ready", conf);
-            direct_vi_tts.push_back(fresh);
+            add_log_locked(i, fresh, "", "vi_ready", sure);
+            narrate_locked(fresh, fresh);
           } else {
             SubBox sb = R.last_box;
             if (sb.w <= 0 || sb.h <= 0) sb = SubBox{r.x, r.y, r.w, r.h};
-            new_jobs.push_back(PendingTrJob{i, acc, fresh, conf, sb});
+            PendingTrJob job{i, acc, fresh, sure, sb, gen, g_speech_epoch};
+            if (tm_speech::enqueue(g_jobs, std::move(job))) queued = true;
+            else ++g_translation_overflow;
           }
         }
       }
-      for (const std::string& vi_line : direct_vi_tts) {
-        tm_log("thuyết minh [vi_ready|0.0ms] %.2f: %s", conf, vi_line.c_str());
-        if (set.tts_enabled && tm_tts_ready()) {
-          tm_tts_say(vi_line.c_str(), set.voice.c_str(), (float)set.speed, set.volume, 0);
-        }
-      }
-      if (!new_jobs.empty()) {
-        {
-          std::lock_guard<std::mutex> lk(g_job_mu);
-          for (auto& jb : new_jobs) g_jobs.push_back(std::move(jb));
-        }
-        g_job_cv.notify_one();
-      }
+      if (queued) g_job_cv.notify_one();
     };
 
     for (int i : todo_ocr) {
@@ -1361,8 +1025,11 @@ void* watch_thread(void*) {
       float conf = 0;
       std::string text;
       SubBox cbox;
-      if (!crops[i].empty())
+      if (!crops[i].empty()) {
+        double started = now_ms();
         text = ocr_text(crops[i].data(), regs[i].w, regs[i].h, regs[i].w, set.min_conf, &conf, &cbox);
+        R.ocr_cost_ms = .75 * R.ocr_cost_ms + .25 * (now_ms() - started);
+      }
       R.last_ocr_text = text;
       R.last_ocr_conf = conf;
       if (cbox.w > 0 && cbox.h > 0) {
@@ -1372,10 +1039,17 @@ void* watch_thread(void*) {
     }
     for (int i : todo_reuse) {
       Runtime& R = rt[i];
-      if (!R.cand_key.empty()) feed_region(i, R.last_ocr_text, R.last_ocr_conf, false);
+      if (R.spoken && !R.half_drawn_count) {
+        const double now = now_ms();
+        R.rolling.visible_at = now;
+        std::lock_guard<std::mutex> g(g_mu);
+        if (gen == g_regions_gen) hold_tv_subtitle_locked(i, R, now);
+      } else if (!R.cand_key.empty() || R.half_drawn_count)
+        feed_region(i, R.last_ocr_text, R.last_ocr_conf, false);
     }
 
-    int hz = std::max(2, std::min(set.hz, 30));
+    /* 15 looks per second still catch every subtitle on the base console. */
+    int hz = std::max(2, std::min(set.hz, g_is_pro ? 30 : 15));
     double spent = now_ms() - t0, period = 1000.0 / hz;
     if (spent < period) usleep((useconds_t)((period - spent) * 1000));
   }
@@ -1486,6 +1160,7 @@ void serve_frame(int fd, const std::string& q) {
       return;
     }
   }
+  tm_thread_background();  /* this thread only serves this picture */
   std::vector<uint8_t> rgb((size_t)ow * oh * 3);
   tm_cap_lock();
   int rc = tm_cap_grab_rgb(c.x, c.y, c.w, c.h, c.s, rgb.data());
@@ -1514,6 +1189,7 @@ void serve_mjpeg(int fd, const std::string& q) {
                    "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=tmframe\r\n"
                    "Cache-Control: no-store\r\n%sConnection: close\r\n\r\n", kCors);
   if (send_all(fd, hdr, (size_t)n)) return;
+  tm_thread_background();
   std::vector<uint8_t> pix;
   std::string jpg;
   double period = 1000.0 / fps;
@@ -1538,6 +1214,7 @@ void serve_mjpeg(int fd, const std::string& q) {
 
 std::string state_json() {
   TmTrStats trs = tm_tr_stats();
+  const bool model_exists = tm_mt_model_exists();
   std::lock_guard<std::mutex> g(g_mu);
   char b[640];
   std::string o = "{\"ok\":true,\"version\":\"" TM_VERSION "\"";
@@ -1547,6 +1224,9 @@ std::string state_json() {
            g_set.enabled ? "true" : "false", g_set.debug ? "true" : "false",
            g_editing ? "true" : "false");
   o += b;
+  o += ",\"play_mode\":\"" + std::string(tm_mode::names[tm_mode::current(switches_locked())]) +
+       "\",\"stage\":\"" + stage_locked(trs) +
+       "\",\"settings_saved\":" + (g_settings_saved ? "true" : "false");
   o += ",\"title\":\"" + json_esc(g_title) + "\",\"profile\":\"" + json_esc(g_profile) + "\"";
   o += ",\"capture\":{\"ok\":" + std::string(tm_cap_ok() ? "true" : "false") +
        ",\"status\":\"" + json_esc(tm_cap_status()) + "\"}";
@@ -1554,7 +1234,9 @@ std::string state_json() {
   o += ",\"ocr\":{\"ready\":" + std::string(tm_ocr_ready() ? "true" : "false") +
        ",\"status\":\"" + json_esc(tm_ocr_status()) + "\"" + b;
   o += ",\"tts\":{\"ready\":" + std::string(tm_tts_ready() ? "true" : "false") +
-       ",\"status\":\"" + json_esc(tm_tts_status()) + "\"}";
+       ",\"status\":\"" + json_esc(g_tts_loading ? "Đang nạp giọng" : tm_tts_status()) + "\"" +
+       ",\"start_ms\":" + std::to_string(tm_tts_start_ms()) +
+       ",\"overflow\":" + std::to_string(tm_tts_overflow() + g_translation_overflow) + "}";
   snprintf(b, sizeof b,
            ",\"settings\":{\"voice\":\"%s\",\"speed\":%.2f,\"volume\":%d,\"min_conf\":%.2f,"
            "\"stable_ms\":%d,\"hz\":%d,\"skip_speaker\":%s,\"tts_enabled\":%s,"
@@ -1567,31 +1249,28 @@ std::string state_json() {
            g_set.sub_size, g_set.sub_y, g_set.sub_bg, json_esc(g_set.sub_color).c_str());
   o += b;
   snprintf(b, sizeof b,
-           ",\"translate\":{\"http_ready\":%s,\"mode\":%d,\"provider\":\"%s\",\"catalog_id\":\"%s\","
-           "\"active_id\":\"%s\",\"active_name\":\"%s\",\"active_genre\":\"%s\","
+           ",\"translate\":{\"local_only\":true,\"provider\":\"local\",\"mode\":%d,\"tr_style\":%d,"
+           "\"local_model_loaded\":%s,\"local_model_exists\":%s,\"local_model_failed\":%s,\"local_model_status\":\"%s\","
            "\"catalog_games\":%d,\"viethoa_lines\":%d,\"unique_keys\":%d,\"cache_lines\":%d,\"common_ui\":%d,"
-           "\"hits_viethoa\":%d,\"hits_cache\":%d,\"hits_online\":%d,\"errors_online\":%d,"
-           "\"last_pos\":%d,\"last_ms\":%.2f,\"last_engine\":\"%s\",\"last_match\":\"%s\",",
-           trs.http_ready ? "true" : "false", g_set.tr.mode, json_esc(g_set.tr.provider).c_str(),
-           json_esc(g_set.tr.catalog_id).c_str(), json_esc(trs.active_id).c_str(),
-           json_esc(trs.active_name).c_str(), json_esc(trs.active_genre).c_str(),
+           "\"hits_viethoa\":%d,\"hits_cache\":%d,\"hits_local\":%d,\"errors_local\":%d,"
+           "\"last_pos\":%d,\"last_ms\":%.2f,",
+           g_set.tr.mode, g_set.tr.style, trs.local_model_loaded ? "true" : "false",
+           model_exists ? "true" : "false", tm_mt_load_failed() ? "true" : "false",
+           json_esc(tm_mt_status()).c_str(),
            trs.catalog_games, trs.active_viethoa_lines, trs.active_unique_keys,
-           trs.active_cache_lines, trs.common_ui_lines,
-           trs.hits_viethoa, trs.hits_cache, trs.hits_online, trs.errors_online,
-           trs.last_script_pos, trs.last_ms, json_esc(trs.last_engine).c_str(),
-           json_esc(trs.last_match_kind).c_str());
+           trs.active_cache_lines, trs.common_ui_lines, trs.hits_viethoa, trs.hits_cache,
+           trs.hits_local, trs.errors_local, trs.last_script_pos, trs.last_ms);
   o += b;
-  o += "\"last_error\":\"" + json_esc(trs.last_error) + "\","
-       "\"gemini_model\":\"" + json_esc(g_set.tr.gemini_model) + "\","
-       "\"has_gemini_key\":" + (!g_set.tr.gemini_key.empty() ? "true" : "false") + ","
-       "\"gemini_masked\":\"" + json_esc(tm_tr_mask_key(g_set.tr.gemini_key)) + "\","
-       "\"groq_model\":\"" + json_esc(g_set.tr.groq_model) + "\","
-       "\"has_groq_key\":" + (!g_set.tr.groq_key.empty() ? "true" : "false") + ","
-       "\"groq_masked\":\"" + json_esc(tm_tr_mask_key(g_set.tr.groq_key)) + "\","
-       "\"custom_endpoint\":\"" + json_esc(g_set.tr.custom_endpoint) + "\","
-       "\"custom_model\":\"" + json_esc(g_set.tr.custom_model) + "\","
-       "\"has_custom_key\":" + (!g_set.tr.custom_key.empty() ? "true" : "false") + ","
-       "\"custom_masked\":\"" + json_esc(tm_tr_mask_key(g_set.tr.custom_key)) + "\","
+  o += "\"ai_on\":" + std::string(g_set.tr_mode_on == TM_TR_HYBRID ? "true" : "false") +
+       ",\"saved_age_ms\":" + std::to_string(trs.saved_age_ms) +
+       ",\"save_failed\":" + (trs.save_failed ? "true" : "false") + ",";
+  o += "\"catalog_id\":\"" + json_esc(g_set.tr.catalog_id) + "\","
+       "\"active_id\":\"" + json_esc(trs.active_id) + "\","
+       "\"active_name\":\"" + json_esc(trs.active_name) + "\","
+       "\"active_genre\":\"" + json_esc(trs.active_genre) + "\","
+       "\"last_engine\":\"" + json_esc(trs.last_engine) + "\","
+       "\"last_match\":\"" + json_esc(trs.last_match_kind) + "\","
+       "\"last_error\":\"" + json_esc(trs.last_error) + "\","
        "\"extra_prompt\":\"" + json_esc(g_set.tr.extra_prompt) + "\"}";
   o += ",\"voices\":[";
   for (int i = 0; i < tm_tts_voice_count(); i++) {
@@ -1626,7 +1305,31 @@ std::string state_json() {
   return o;
 }
 
+/* Everything the TV menu shows, short enough for its small buffer. */
+std::string menu_txt() {
+  const TmTrStats trs = tm_tr_stats();
+  const bool named = trs.active_viethoa_lines > 0;
+  std::lock_guard<std::mutex> g(g_mu);
+  const int voice = tm_tts_voice_find(g_set.voice.c_str());
+  char b[512];
+  snprintf(b, sizeof b,
+           "v1\nversion=" TM_VERSION "\nmode=%s\nai=%d\nstyle=%d\nsub_cover=%d\nsub_src=%d\n"
+           "sub_size=%d\nsub_bg=%d\nvolume=%d\nspeed=%d\nnames=%d\nframe=%d\nstage=%s\n"
+           "lines=%d\nsaved=%d|%d|%d\nsettings_saved=%d\n",
+           tm_mode::names[tm_mode::current(switches_locked())], g_set.tr_mode_on == TM_TR_HYBRID ? 1 : 0,
+           g_set.tr.style, g_set.sub_cover ? 1 : 0, g_set.sub_show_src ? 1 : 0, g_set.sub_size,
+           g_set.sub_bg, g_set.volume, (int)std::lround(g_set.speed * 100), g_set.skip_speaker ? 0 : 1,
+           g_set.debug ? 1 : 0, stage_locked(trs), trs.active_viethoa_lines, trs.active_cache_lines,
+           trs.saved_age_ms, trs.save_failed ? 1 : 0, g_settings_saved ? 1 : 0);
+  std::string o = b;
+  o += "voice=" + std::to_string(voice + 1) + "|" + std::to_string(tm_tts_voice_count()) + "|" +
+       clean_field(voice >= 0 ? tm_tts_voice_name(voice) : "") + "\n";
+  o += "pack=" + clean_field(named ? trs.active_name : "") + "\n";
+  return o;
+}
+
 std::string overlay_txt() {
+  const std::string pack = tm_tr_stats().active_name;
   std::lock_guard<std::mutex> g(g_mu);
   double now = now_ms();
   std::string o = "v1\n";
@@ -1634,10 +1337,10 @@ std::string overlay_txt() {
   snprintf(b, sizeof b, "enabled=%d\ndebug=%d\nediting=%d\ntitle=%s\nqr_seq=%u\ntr_meta=%d|%s|%d\n",
            g_set.enabled ? 1 : 0, g_set.debug ? 1 : 0, g_editing ? 1 : 0,
            g_title.c_str(), g_qr_seq,
-           g_set.tr.mode, clean_field(g_set.tr.provider).c_str(), g_set.tts_enabled ? 1 : 0);
+           g_set.tr.mode, "local", g_set.tts_enabled ? 1 : 0);
   o += b;
   snprintf(b, sizeof b, "sub_cfg=%d|%d|%d|%d|%d|%s|%d\n",
-           g_set.sub_enabled ? 1 : 0, g_set.sub_cover ? 1 : 0, g_set.sub_size,
+           g_set.sub_enabled && g_set.tr.mode ? 1 : 0, g_set.sub_cover ? 1 : 0, g_set.sub_size,
            g_set.sub_y, g_set.sub_bg, clean_field(g_set.sub_color).c_str(),
            g_set.sub_show_src ? 1 : 0);
   o += b;
@@ -1655,6 +1358,10 @@ std::string overlay_txt() {
        clean_field(g_sub.source) + "|" +
        clean_field(sub_active ? g_sub.vi : "") + "|" +
        clean_field(sub_active ? g_sub.src : "") + "\n";
+  if (g_notice.seq && now - g_notice.at < 8000) {
+    snprintf(b, sizeof b, "notice=%u|%s|%d|%d|", g_notice.seq, g_notice.code, g_notice.packs, g_notice.saved);
+    o += b + clean_field(g_notice.packs ? pack : "") + "\n";
+  }
   for (size_t i = 0; i < g_regions.size(); i++) {
     const Region& r = g_regions[i];
     snprintf(b, sizeof b, "region=%zu|%d|%d|%d|%d|%d|", i, r.on ? 1 : 0, r.x, r.y, r.w, r.h);
@@ -1728,6 +1435,15 @@ void handle(int fd) {
   if (path == "/api/tm/state") { reply_json(fd, state_json()); return; }
   if (path == "/api/tm/overlay.txt") { reply(fd, 200, "text/plain; charset=utf-8", overlay_txt()); return; }
 
+  if (path == "/api/tm/menu") { reply(fd, 200, "text/plain; charset=utf-8", menu_txt()); return; }
+  if (path == "/api/tm/saved") { reply_json(fd, tm_tr_saved_json()); return; }
+  if (path == "/api/tm/saved/clear") {
+    bool all = false;
+    json_bool(b, "all", &all);
+    reply_json(fd, "{\"ok\":true,\"removed\":" + std::to_string(tm_tr_clear_saved(all)) + "}");
+    return;
+  }
+
   if (path == "/api/tm/profiles") {
     reply_json(fd, tm_tr_catalog_json());
     return;
@@ -1743,8 +1459,10 @@ void handle(int fd) {
     bool apply_regs = true;
     json_str(b, "id", &id);
     json_bool(b, "apply_regions", &apply_regs);
+    std::string title;
     {
       std::lock_guard<std::mutex> g(g_mu);
+      reset_dialogue_locked();
       g_set.tr.catalog_id = (id == "auto") ? "" : id;
       g_profile_catalog_id = g_set.tr.catalog_id;
       if (apply_regs && !g_set.tr.catalog_id.empty()) {
@@ -1757,13 +1475,14 @@ void handle(int fd) {
             clamp_region(r);
             g_regions.push_back(r);
           }
-          g_regions_gen++;
         }
       }
       save_settings_locked();
       save_regions_locked();
-      tm_tr_set_active_game(g_title, g_set.tr.catalog_id);
+      title = g_title;
+      id = g_set.tr.catalog_id;
     }
+    tm_tr_set_active_game(title, id);
     TmTrStats st = tm_tr_stats();
     char jb[256];
     snprintf(jb, sizeof jb, "{\"ok\":true,\"active_id\":\"%s\",\"viethoa_lines\":%d,\"cache_lines\":%d}",
@@ -1784,11 +1503,18 @@ void handle(int fd) {
     }
     TmTrResult res;
     tm_tr_translate(text, set.tr, false, &res);
-    if (show_tv && !res.text.empty()) {
+    {
+      std::lock_guard<std::mutex> g(g_mu);
+      if (!uses_ai_locked()) {
+        g_release_requested = true;
+        g_job_cv.notify_one();
+      }
+    }
+    if (res.ok && show_tv && !res.text.empty()) {
       std::lock_guard<std::mutex> g(g_mu);
       set_tv_subtitle_locked(0, res.text, text, res.source);
     }
-    if (speak && tm_tts_ready() && !res.text.empty()) {
+    if (res.ok && speak && tm_tts_ready() && !res.text.empty()) {
       tm_tts_say(res.text.c_str(), set.voice.c_str(), (float)set.speed, set.volume, 1);
     }
     char jb[256];
@@ -1835,17 +1561,19 @@ void handle(int fd) {
     return;
   }
   if (path == "/api/tm/config") {
-    bool cat_changed = false;
+    /* Only the fields in the request change, so two screens that are open at
+     * the same time never undo each other. */
+    std::string title, catalog, mode;
+    bool cat_changed = false, saved = false;
     {
       std::lock_guard<std::mutex> g(g_mu);
       bool bv;
       double d;
       std::string s;
-      if (json_bool(b, "enabled", &bv)) g_set.enabled = bv;
+      const Settings old = g_set;
+      const bool spoke = speaks_locked(), used_ai = uses_ai_locked();
       if (json_bool(b, "debug_frames", &bv)) g_set.debug = bv;
       if (json_bool(b, "skip_speaker", &bv)) g_set.skip_speaker = bv;
-      if (json_bool(b, "tts_enabled", &bv)) g_set.tts_enabled = bv;
-      if (json_bool(b, "sub_enabled", &bv)) g_set.sub_enabled = bv;
       if (json_bool(b, "sub_cover", &bv)) g_set.sub_cover = bv;
       if (json_bool(b, "sub_show_src", &bv)) g_set.sub_show_src = bv;
       if (json_num(b, "sub_size", &d)) g_set.sub_size = std::max(18, std::min((int)d, 58));
@@ -1853,56 +1581,77 @@ void handle(int fd) {
       if (json_num(b, "sub_bg", &d)) g_set.sub_bg = std::max(0, std::min((int)d, 100));
       if (json_str(b, "sub_color", &s) && !s.empty() && s[0] == '#') g_set.sub_color = s;
       if (json_str(b, "voice", &s)) g_set.voice = s;
+      const int voices = tm_tts_voice_count();
+      if (json_num(b, "voice_step", &d) && voices > 0) {
+        const int at = tm_tts_voice_find(g_set.voice.c_str()) + (d < 0 ? -1 : 1);
+        g_set.voice = tm_tts_voice_id((at + voices) % voices);
+      }
       if (json_num(b, "speed", &d)) g_set.speed = std::max(0.5, std::min(d, 2.5));
-      if (json_num(b, "volume", &d)) g_set.volume = std::max(0, std::min((int)d, 100));
+      if (json_num(b, "volume", &d)) g_set.volume = std::clamp((int)d, 0, tm_voice::max_volume);
       if (json_num(b, "min_conf", &d)) g_set.min_conf = std::max(0.3, std::min(d, 0.99));
-      if (json_num(b, "stable_ms", &d)) g_set.stable_ms = std::max(0, std::min((int)d, 3000));
+      if (json_num(b, "stable_ms", &d)) g_set.stable_ms = std::clamp((int)d, 0, 350);
       if (json_num(b, "hz", &d)) g_set.hz = std::max(2, std::min((int)d, 30));
 
-      if (json_bool(b, "vi_game_mode", &bv)) {
-        if (bv) {
-          g_set.tr.mode = TM_TR_OFF;
-          g_set.tts_enabled = true;
-          g_set.sub_enabled = false;
-          g_set.enabled = true;
-          g_sub.expires_at = 0;
-        } else {
-          g_set.tr.mode = TM_TR_HYBRID;
-          g_set.sub_enabled = true;
-        }
-      }
+      auto sw = switches_locked();
+      if (json_bool(b, "tts_enabled", &bv)) sw.speak = bv;
+      if (json_bool(b, "sub_enabled", &bv)) sw.subtitles = bv;
       if (json_num(b, "tr_mode", &d)) {
-        g_set.tr.mode = std::max(0, std::min((int)d, 2));
-        if (g_set.tr.mode == TM_TR_OFF) g_sub.expires_at = 0;
+        sw.translate = std::max(0, std::min((int)d, 2));
+        if (sw.translate) sw.translate_on = sw.translate;
       }
-      if (json_str(b, "tr_provider", &s) && !s.empty()) g_set.tr.provider = s;
+      if (json_bool(b, "ai_on", &bv)) {
+        sw.translate_on = bv ? TM_TR_HYBRID : TM_TR_OFFLINE_ONLY;
+        if (sw.translate) sw.translate = sw.translate_on;
+      }
+      if (json_bool(b, "vi_game_mode", &bv)) {
+        if (bv) tm_mode::apply(sw, tm_mode::Vietnamese);
+        else if (!sw.translate) sw.translate = sw.translate_on;
+      }
+      if (json_bool(b, "enabled", &bv)) {
+        if (bv && !json_find(b, "tts_enabled") && !json_find(b, "sub_enabled")) tm_mode::turn_on(sw);
+        else sw.enabled = bv;
+      }
+      if (json_str(b, "play_mode", &s)) {
+        const auto want = tm_mode::from_name(s.c_str());
+        if (want != tm_mode::count) tm_mode::apply(sw, want);
+      }
+      set_switches_locked(sw);
+      if (!g_set.sub_enabled || g_set.tr.mode == TM_TR_OFF) g_sub.expires_at = 0;
+
+      if (json_num(b, "tr_style", &d) && std::isfinite(d))
+        g_set.tr.style = (int)std::clamp(d, 0.0, 3.0);
       if (json_str(b, "tr_catalog_id", &s)) {
         std::string want = (s == "auto") ? "" : s;
         if (want != g_set.tr.catalog_id) { g_set.tr.catalog_id = want; cat_changed = true; }
       }
-      if (json_str(b, "gemini_model", &s) && !s.empty()) g_set.tr.gemini_model = s;
-      if (json_str(b, "groq_model", &s) && !s.empty()) g_set.tr.groq_model = s;
-      if (json_str(b, "custom_endpoint", &s)) g_set.tr.custom_endpoint = s;
-      if (json_str(b, "custom_model", &s) && !s.empty()) g_set.tr.custom_model = s;
-      if (json_str(b, "extra_prompt", &s)) g_set.tr.extra_prompt = s;
+      if (json_str(b, "extra_prompt", &s) && s.size() <= 2000) {
+        for (char& c : s) if (c == '\r' || c == '\n') c = ';';
+        g_set.tr.extra_prompt = s;
+      }
+      saved = save_settings_locked();
+      if (cat_changed || old.enabled != g_set.enabled || old.tts_enabled != g_set.tts_enabled ||
+          old.tr.mode != g_set.tr.mode || old.tr.style != g_set.tr.style ||
+          old.tr.extra_prompt != g_set.tr.extra_prompt) reset_dialogue_locked();
+      title = g_title;
+      catalog = g_set.tr.catalog_id;
+      mode = tm_mode::names[tm_mode::current(switches_locked())];
 
-      /* API keys: empty omitted keeps existing key; "__CLEAR__" clears stored key */
-      if (json_str(b, "gemini_key", &s)) {
-        if (s == "__CLEAR__") g_set.tr.gemini_key.clear();
-        else if (!s.empty()) g_set.tr.gemini_key = s;
+      /* Models are only held while a game needs them. Switched on in the middle
+       * of a game, they load now and not with the next line. */
+      if (!speaks_locked()) tm_tts_release();
+      else if (g_live && (!spoke || old.voice != g_set.voice)) tm_tts_prepare(g_set.voice.c_str());
+      if (!uses_ai_locked()) {
+        g_release_requested = true;
+        g_preload_requested = false;
+      } else if (g_live && !used_ai) {
+        g_release_requested = false;
+        g_preload_requested = true;
       }
-      if (json_str(b, "groq_key", &s)) {
-        if (s == "__CLEAR__") g_set.tr.groq_key.clear();
-        else if (!s.empty()) g_set.tr.groq_key = s;
-      }
-      if (json_str(b, "custom_key", &s)) {
-        if (s == "__CLEAR__") g_set.tr.custom_key.clear();
-        else if (!s.empty()) g_set.tr.custom_key = s;
-      }
-      save_settings_locked();
-      if (cat_changed) tm_tr_set_active_game(g_title, g_set.tr.catalog_id);
+      g_job_cv.notify_one();
     }
-    reply_json(fd, "{\"ok\":true}");
+    if (cat_changed) tm_tr_set_active_game(title, catalog);
+    reply_json(fd, "{\"ok\":true,\"saved\":" + std::string(saved ? "true" : "false") +
+                   ",\"play_mode\":\"" + mode + "\"}");
     return;
   }
   if (path == "/api/tm/regions") {
@@ -1923,7 +1672,7 @@ void handle(int fd) {
     }
     std::lock_guard<std::mutex> g(g_mu);
     g_regions = out;
-    g_regions_gen++;
+    reset_dialogue_locked();
     save_regions_locked();
     reply_json(fd, "{\"ok\":true}");
     return;
@@ -1989,18 +1738,34 @@ void handle(int fd) {
     {
       std::lock_guard<std::mutex> g(g_mu);
       s = g_set;
+      if (g_tts_loading) {
+        reply_json(fd, "{\"ok\":false,\"msg\":\"Đang nạp giọng\"}");
+        return;
+      }
     }
     if (!tm_tts_ready()) {
       reply_json(fd, "{\"ok\":false,\"msg\":\"" + json_esc(tm_tts_status()) + "\"}");
       return;
     }
+    // Preview current values even while the debounced config save is pending.
+    double d;
+    if (json_num(b, "speed", &d)) s.speed = std::clamp(d, .5, 2.5);
+    if (json_num(b, "volume", &d)) s.volume = std::clamp((int)d, 0, tm_voice::max_volume);
     const std::string& use_voice = voice.empty() ? s.voice : voice;
     int rc = tm_tts_say(text.c_str(), use_voice.c_str(), (float)s.speed, s.volume, 1);
+    {
+      std::lock_guard<std::mutex> g(g_mu);
+      if (!speaks_locked() || g_title.empty()) tm_tts_release(); /* once the preview is done */
+    }
     reply_json(fd, rc == 0 ? "{\"ok\":true}" : "{\"ok\":false,\"msg\":\"không đọc được\"}");
     return;
   }
   if (path == "/api/tm/stop") {
-    tm_tts_stop();
+    {
+      std::lock_guard<std::mutex> g(g_mu);
+      ++g_speech_epoch;
+      tm_tts_stop();
+    }
     reply_json(fd, "{\"ok\":true}");
     return;
   }
@@ -2027,7 +1792,7 @@ void handle(int fd) {
         Region& r = g_regions[id];
         r.x = x; r.y = y; r.w = w; r.h = h;
         clamp_region(r);
-        g_regions_gen++;
+        reset_dialogue_locked();
         save_regions_locked();
       } else ok = false;
     } else if (path == "/api/tm/overlay/add") {
@@ -2038,14 +1803,14 @@ void handle(int fd) {
         r.name = nm[0] ? nm : ("Vùng " + std::to_string(g_regions.size() + 1));
         clamp_region(r);
         g_regions.push_back(r);
-        g_regions_gen++;
+        reset_dialogue_locked();
         save_regions_locked();
       } else ok = false;
     } else if (path == "/api/tm/overlay/del") {
       int id = atoi(b);
       if (id >= 0 && id < (int)g_regions.size()) {
         g_regions.erase(g_regions.begin() + id);
-        g_regions_gen++;
+        reset_dialogue_locked();
         save_regions_locked();
       } else ok = false;
     } else {
@@ -2103,13 +1868,97 @@ void* accept_thread(void*) {
   return nullptr;
 }
 
+std::string read_small(const char* path) {
+  std::string out;
+  if (FILE* f = fopen(path, "rb")) {
+    char b[512];
+    out.assign(b, fread(b, 1, sizeof b, f));
+    fclose(f);
+  }
+  return out;
+}
+
+/* Games with ready-made lines, and a fingerprint of all translation data. */
+int g_pack_games = 0;
+
+std::string data_stamp() {
+  std::vector<std::string> names;
+  long long bytes = 0;
+  if (DIR* d = opendir(TM_ROOT "/viethoa")) {
+    while (const dirent* e = readdir(d)) {
+      const std::string name = e->d_name;
+      struct stat st;
+      if (stat((std::string(TM_ROOT "/viethoa/") + name).c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+      bytes += st.st_size;
+      const size_t dot = name.rfind('.');
+      if (dot == std::string::npos) continue;
+      const std::string stem = name.substr(0, dot), type = name.substr(dot);
+      if ((type == ".vhbin" || type == ".tsv") && stem != "common_ui" && stem != "profiles" && stem != "terms")
+        names.push_back(stem);
+    }
+    closedir(d);
+  }
+  std::sort(names.begin(), names.end());
+  names.erase(std::unique(names.begin(), names.end()), names.end());
+  g_pack_games = (int)names.size();
+  unsigned char head[16] = {};
+  if (FILE* f = fopen(TM_MT_MODEL_PATH, "rb")) {
+    if (fread(head, 1, sizeof head, f) != sizeof head) memset(head, 0, sizeof head);
+    fclose(f);
+  }
+  char b[256];
+  snprintf(b, sizeof b, TM_VERSION " packs=%d bytes=%lld model=%02x%02x%02x%02x\n", g_pack_games, bytes,
+           head[12], head[13], head[14], head[15]);
+  return b;
+}
+
+/* After an update: tidy the saved lines and read the whole translation model
+ * once, so a file damaged on its way to the console is noticed now and not in
+ * the middle of a game. Needs no network. */
+void install_data(const std::string& stamp) {
+  const double t0 = now_ms();
+  int files = 0;
+  const int lines = tm_tr_clean_saved(&files);
+  tm_mt_preload();
+  const bool ok = tm_mt_loaded();
+  mkdir(TM_ROOT "/cache", 0777);
+  if (ok) tm_replace_file(TM_ROOT "/cache/version.txt", stamp);
+  tm_log("dữ liệu mới: %d game có sẵn câu, %d câu đã lưu trong %d tệp, AI: %s, %.0f ms", g_pack_games,
+         lines, files, tm_mt_status().c_str(), now_ms() - t0);
+  if (ok) {
+    char msg[320];
+    snprintf(msg, sizeof msg, "PSVietHoa: đã cài xong. %d game có sẵn câu dịch, game khác dùng AI trên PS5.\n"
+             "Translation data installed, works without a network.", g_pack_games);
+    tm_notify(msg);
+  } else if (g_set.tr_mode_on == TM_TR_HYBRID) {
+    tm_notify("PSVietHoa: tệp AI dịch thiếu hoặc hỏng. Chép lại thư mục thuyetminh/models/mt vào /data.\n"
+              "AI file missing or damaged. Copy thuyetminh/models/mt to /data again.");
+  }
+  std::lock_guard<std::mutex> g(g_mu);
+  g_installing = false;
+  if (ok && !(g_live && uses_ai_locked())) {
+    g_release_requested = true;
+    g_job_cv.notify_one();
+  }
+}
+
 void* init_thread(void*) {
+  tm_thread_background();
   g_is_pro = detect_ps5_pro();
+  const std::string data = data_stamp();
+  const bool new_data = read_small(TM_ROOT "/cache/version.txt") != data;
+  if (new_data) {
+    std::lock_guard<std::mutex> g(g_mu);
+    g_installing = true;
+  }
+  if (new_data) tm_notify("PSVietHoa: đang cài dữ liệu dịch mới, không cần mạng…\nInstalling translation data, no network needed…");
   /* Auto-detect unlocked logical CPUs on PS5 Fat/Slim vs PS5 Pro */
   uint64_t mask = 0;
   syscall(487 /* SYS_cpuset_getaffinity */, 3 /* CPU_LEVEL_WHICH */, 1 /* CPU_WHICH_TID */, -1, sizeof(mask), &mask);
   int avail_cpus = mask ? __builtin_popcountll(mask) : 5;
-  int ort_threads = (g_is_pro && avail_cpus >= 6) ? 5 : std::max(2, std::min(4, avail_cpus - 1));
+  /* The game needs these cores too: more threads finish a line only slightly
+   * sooner, but stall every game thread that shares them. */
+  int ort_threads = (g_is_pro && avail_cpus >= 6) ? 3 : 2;
   {
     std::lock_guard<std::mutex> g(g_mu);
     int target_hz = g_is_pro ? 30 : 25;
@@ -2128,7 +1977,14 @@ void* init_thread(void*) {
   }
   /* voice: shares the global ORT thread pool */
   int rc = tm_tts_init(kModelsTts, ort_threads);
+  {
+    std::lock_guard<std::mutex> g(g_mu);
+    g_tts_loading = g_starting = false;
+    if (rc != 0) tm_tts_stop();
+    else if (g_live && speaks_locked()) tm_tts_prepare(g_set.voice.c_str());
+  }
   tm_log("TTS init rc=%d: %s", rc, tm_tts_status());
+  if (new_data) install_data(data);
   return nullptr;
 }
 
@@ -2209,7 +2065,7 @@ extern "C" int tm_service_start(void) {
   {
     std::lock_guard<std::mutex> g(g_mu);
     load_settings_locked();
-    use_profile_locked("");
+    use_profile_locked("");   /* the "default" pack is loaded by tm_tr_init() */
   }
   int fd = socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) return -1;

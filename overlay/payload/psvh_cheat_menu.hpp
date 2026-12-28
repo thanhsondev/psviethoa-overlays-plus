@@ -24,7 +24,7 @@
  * tro vao rac, va lan gan chu tiep theo la SIGSEGV, SceShellUI sap (CE-108).
  * Da xay ra that: menu chay duoc vai buoc roi sap dung o redraw(). */
 struct PsvhCheatMenuRoots {
-    void* slot[96];
+    void* slot[128];
 };
 void psvh_cheat_menu_bind_roots(PsvhCheatMenuRoots* roots);
 
@@ -38,6 +38,10 @@ bool psvh_cheat_menu_tick(MonoDomain* domain, MonoClass* widget_class,
                           MonoClass* panel_class, MonoClass* label_class,
                           MonoObject* root_widget);
 
+/* Buoc chuyen dong xen giua hai nhip, chi goi khi menu dang chuyen dong. */
+bool psvh_cheat_menu_animating();
+void psvh_cheat_menu_animate(MonoClass* panel_class);
+
 /* Don sach widget. Goi truoc khi nha root_widget (game thoat, hoac unload). */
 void psvh_cheat_menu_destroy(MonoObject* root_widget, MonoClass* widget_class);
 
@@ -48,7 +52,7 @@ void psvh_cheat_menu_destroy(MonoObject* root_widget, MonoClass* widget_class);
  * phai hai. Tra ve so byte doc duoc, hoac -1.
  *
  * Co thoi gian cho 1 giay; dich vu chet thi tra -1 chu khong treo. */
-long psvh_cheat_call(const char* cmd, char* out, unsigned out_size);
+long psvh_cheat_call(const char* cmd, char* out, unsigned out_size, int wait_s = 1);
 
 /* Da mo duoc tay cam chua. Trang web hien cai nay ra, vi neu scePadOpen bi
  * tu choi thi cong tac bat menu van bat duoc nhung bam nut se khong an —

@@ -7,6 +7,8 @@
 #include "psvh_pad.hpp"
 #include "web_server.hpp"
 #include "psvh_fan.hpp"
+#include "psvh_hud.hpp"
+#include "psvh_ui.hpp"
 
 /* PSVIETHOA: nhiet do vua doc, cho trang web lay qua /api/telemetry.
  * Chi la hai so nguyen ghi/doc nguyen tu tren x86 nen khong can khoa. */
@@ -34,6 +36,7 @@ volatile int g_psvh_mem_total[2][3] = {{0, 0, 0}, {0, 0, 0}};
 #include <sys/types.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
+#include <sys/stat.h>
 #include <dlfcn.h>
 
 extern "C" {
@@ -270,8 +273,10 @@ struct OverlayHudContext {
     MonoObject* title_cells[METRIC_COUNT] = {nullptr};
     MonoObject* metric_cells[METRIC_COUNT] = {nullptr};
     MonoObject* metric_val_labels[METRIC_COUNT] = {nullptr};
-    MonoObject* sep_cells[METRIC_COUNT] = {nullptr};
-    int active_metric_count = 0;
+    MonoObject* segments[21] = {};
+    unsigned mask = 0;
+    hud::Value cache[METRIC_COUNT] = {};
+    bool hidden = false;
 };
 
 static MonoObject* create_hud_cell(MonoDomain* domain, MonoClass* panel_class,
@@ -328,49 +333,53 @@ static MonoObject* create_hud_label(MonoDomain* domain, MonoClass* label_class,
     return label;
 }
 
-/* PSVIETHOA: doi mau gia tri theo CAP DO.
- *
- * Bon doi tuong UIColor duoc tao MOT LAN roi dung lai: vong cap nhat chay
- * vai lan moi giay, tao moi moi lan la nem rac cho GC cua Mono khong can
- * thiet.
- *
- * Nguong nhiet  : <60 mat, <70 am, <80 nong, >=80 bao dong
- * Nguong tai CPU: <40 nhe, <70 vua, <90 nang, >=90 kich tran
- */
+// Level zero is the configured value color, also used when a sensor is unavailable.
 struct LevelColor { float r, g, b; };
-static const LevelColor k_level_colors[4] = {
-    {124 / 255.0f, 252 / 255.0f,  60 / 255.0f},  // xanh la — mat / nhe
-    {255 / 255.0f, 221 / 255.0f,  64 / 255.0f},  // vang    — am / vua
-    {255 / 255.0f, 158 / 255.0f,  38 / 255.0f},  // cam     — nong / nang
-    {255 / 255.0f,  69 / 255.0f,  58 / 255.0f},  // do      — bao dong
+static const LevelColor k_level_colors[] = {
+    {0.486f, 0.933f, 0.804f}, {1.0f, 0.820f, 0.494f},
+    {1.0f, 0.592f, 0.267f}, {1.0f, 0.337f, 0.337f}
 };
 
-static int level_for(float value, bool is_temp) {
-    const float t1 = is_temp ? 60.0f : 40.0f;
-    const float t2 = is_temp ? 70.0f : 70.0f;
-    const float t3 = is_temp ? 80.0f : 90.0f;
-    if (value < t1) return 0;
-    if (value < t2) return 1;
-    if (value < t3) return 2;
-    return 3;
+static void set_value(OverlayHudContext& ctx, MetricType mt, MonoClass* lc,
+                      const char* text, float reading = -1) {
+    if (!ctx.metric_val_labels[mt]) return;
+    const bool temp = mt != METRIC_CPU_LOAD;
+    const int level = reading < 0 ? 0 : reading < (temp ? 60 : 40) ? 1 :
+                      reading < 70 ? 2 : reading < (temp ? 80 : 90) ? 3 : 4;
+    const bool recolor = g_config.metrics[mt].val_auto && level != ctx.cache[mt].level;
+    if (!recolor && !ctx.cache[mt].changed(text)) return;
+    struct { char text[32]; } copy;
+    snprintf(copy.text, sizeof(copy.text), "%s", text);
+    psvh_ui_later([ctx = &ctx, mt, lc, copy, level, recolor] {
+        auto& cached = ctx->cache[mt];
+        auto* label = ctx->metric_val_labels[mt];
+        if (cached.changed(copy.text)) {
+            auto* str = mono_string_new(Root_Domain, copy.text);
+            if (!str) return;
+            Set_Property(lc, label, "Text", str);
+            cached.remember(copy.text);
+        }
+        if (!recolor) return;
+        const auto& m = g_config.metrics[mt];
+        const LevelColor color = level ? k_level_colors[level - 1] : LevelColor{m.vr, m.vg, m.vb};
+        if (auto* c = CreateUIColor(color.r, color.g, color.b, 1.0f)) {
+            Set_Property_Invoke(lc, label, "TextColor", c);
+            cached.level = level;
+        }
+    });
 }
 
-static void set_value_leveled(MetricType mt, MonoClass* label_class, MonoObject* label,
-                              const char* text, float value, bool is_temp) {
-    if (!label) return;
-    Set_Property(label_class, label, "Text", mono_string_new(Root_Domain, text));
-    /* Nguoi dung tat "doi mau theo muc" -> giu mau so lieu da chon luc dung
-     * widget, khong ghi de TextColor nua. */
-    if (!g_config.metrics[mt].val_auto) return;
-
-    /* Tao doi tuong mau MOI moi lan. Lan truoc tao giu lai 4 doi tuong
-     * UIColor dung chung cho moi khung — sai: khong co duong ghim (payload
-     * nay khong resolve mono_gchandle_*), nen GC cua Mono don hoac doi cho
-     * chung, lan sau gan vao TextColor la ra mau rac va chu BIEN MAT. Doan
-     * code con lai cua du an cung tao moi moi lan, cu theo vay. */
-    const LevelColor& c = k_level_colors[level_for(value, is_temp)];
-    MonoObject* color = CreateUIColor(c.r, c.g, c.b, 1.0f);
-    if (color) Set_Property_Invoke(label_class, label, "TextColor", color);
+static void set_digits(OverlayHudContext& ctx, MonoClass* pc, const char* text) {
+    const unsigned bits = hud::digits(text);
+    const unsigned changed = bits ^ ctx.mask;
+    if (!changed) return;
+    psvh_ui_later([ctx = &ctx, pc, bits, changed] {
+        for (int i = 0; i < 21; ++i) {
+            if ((changed & (1u << i)) && ctx->segments[i])
+                Set_Property(pc, ctx->segments[i], "BackgroundVisibility", (bits & (1u << i)) != 0);
+        }
+        ctx->mask = bits;
+    });
 }
 
 static void destroy_hud(MonoObject* root_widget, OverlayHudContext* ctx, MonoClass* widget_class) {
@@ -389,429 +398,110 @@ static void destroy_hud(MonoObject* root_widget, OverlayHudContext* ctx, MonoCla
         mono_runtime_invoke(remove_from_parent, ctx->hud_root, nullptr, &exc);
         ctx->hud_root = nullptr;
     }
-    ctx->bg_panel = nullptr;
-    for (int i = 0; i < METRIC_COUNT; i++) {
-        ctx->title_cells[i] = nullptr;
-        ctx->metric_cells[i] = nullptr;
-        ctx->sep_cells[i] = nullptr;
-        ctx->metric_val_labels[i] = nullptr;
-    }
-    ctx->active_metric_count = 0;
-    LOG_INFO("Previous HUD destroyed and detached from RootWidget successfully");
+    *ctx = OverlayHudContext{};
 }
 
-/* PSVIETHOA: kieu xep NGANG — moi chi so [NHAN gia tri] noi tiep nhau tren
- * mot hang, ngan bang "|" mau xam. Hang dai qua be ngang man hinh (tru le
- * hai ben) thi xuong dong. Tung dong canh trai / giua / phai theo pos_h.
- * O gia tri chi rong vua du cho gia tri dai nhat cua chinh chi so do (khong
- * phai cot chung nhu kieu doc), de hang khong bi ho lon. */
-static const char* hud_title_for(MetricType mt, const char** def_val, int* h_len) {
-    const char* title = "";
-    const char* dv = "--";
-    int len = 5;
-    switch (mt) {
-        case METRIC_FPS:      title = "FPS";  dv = "--";              len = 3;  break;
-        case METRIC_CPU:      title = "CPU";  dv = "--°C";            len = 5;  break;
-        case METRIC_CPU_LOAD: title = "LOAD"; dv = "--%";             len = 5;  break;
-        case METRIC_CPU_CLK:  title = "CCLK"; dv = "---- MHz";        len = 8;  break;
-        case METRIC_GPU:      title = "GPU";  dv = "--°C";            len = 5;  break;
-        case METRIC_GPU_CLK:  title = "GCLK"; dv = "---- MHz";        len = 8;  break;
-        case METRIC_RAM:      title = "RAM";  dv = "-- GB";           len = 9;  break;
-        case METRIC_VRAM:     title = "VRAM"; dv = "-- GB";           len = 6;  break;
-        case METRIC_SSD:      title = "SSD";  dv = "--°C";            len = 5;  break;
-        case METRIC_FAN:      title = "FAN";  dv = "--%";             len = 5;  break;
-        case METRIC_POWER:    title = "PWR";  dv = "--- W";           len = 5;  break;
-        case METRIC_IP:       title = "IP";   dv = "---.---.---.---"; len = 13; break;
-        default: break;
-    }
-    if (def_val) *def_val = dv;
-    if (h_len) *h_len = len;
-    return title;
+static MonoObject* hud_rect(MonoDomain* domain, MonoClass* pc, MonoObject* parent,
+                            const char* name, float x, float y, float w, float h,
+                            float r, float g, float b, float a, bool visible) {
+    auto* panel = mono_object_new(domain, pc);
+    if (!panel) return nullptr;
+    mono_runtime_object_init(panel);
+    Set_Property(pc, panel, "Name", mono_string_new(domain, name));
+    Set_Property(pc, panel, "X", x);
+    Set_Property(pc, panel, "Y", y);
+    Set_Property(pc, panel, "Width", w);
+    Set_Property(pc, panel, "Height", h);
+    if (auto* color = CreateUIColor(r, g, b, a))
+        Set_Property_Invoke(pc, panel, "BackgroundColor", color);
+    Set_Property(pc, panel, "BackgroundOpacity", 1.0f);
+    Set_Property(pc, panel, "BackgroundStyle", 1);
+    Set_Property(pc, panel, "BackgroundVisibility", visible);
+    Widget_Append_Child(parent, panel);
+    return panel;
 }
 
-static void build_hud_horizontal(MonoDomain* domain, MonoClass* panel_class,
-                                 MonoClass* label_class, MonoObject* root_widget,
-                                 OverlayHudContext* ctx, MonoObject* hud_font) {
-    const float fs = (float)g_config.font_size;
-    const float row_h = fs * 1.28f;
-    const float char_w = fs * 0.66f;
-    const float gap_title_val = fs * 0.40f;
-    const float sep_w = fs * 1.20f;          /* khoang " | " giua hai chi so */
+static void build_hud(MonoDomain* domain, MonoClass* pc, MonoClass* lc,
+                      MonoObject* root, OverlayHudContext* ctx) {
+    *ctx = OverlayHudContext{};
+    const auto& c = g_config;
+    auto p = hud::arrange(c);
+    if (!p.count || !domain || !root || !pc || !lc) return;
 
-    float max_w = 1920.0f - 2.0f * g_config.offset_x;
-    if (max_w < 400.0f) max_w = 400.0f;
+    // Assemble off-screen and attach the whole HUD in a single operation.
+    auto* panel = mono_object_new(domain, pc);
+    if (!panel) return;
+    ctx->hud_root = panel;
+    mono_runtime_object_init(panel);
+    Set_Property(pc, panel, "Name", mono_string_new(domain, "id_psvh_hud_root"));
+    Set_Property(pc, panel, "X", 0.0f);
+    Set_Property(pc, panel, "Y", 0.0f);
+    Set_Property(pc, panel, "Width", 1920.0f);
+    Set_Property(pc, panel, "Height", 1080.0f);
+    Set_Property(pc, panel, "BackgroundVisibility", false);
 
-    /* Luot 1: chia dong. */
-    MetricType items[METRIC_COUNT];
-    float t_w[METRIC_COUNT], v_w[METRIC_COUNT], x_in_line[METRIC_COUNT];
-    int line_of[METRIC_COUNT];
-    float line_w[METRIC_COUNT] = {0};
-    int n = 0, lines = 0;
-    float cursor = 0.0f;
-    for (int i = 0; i < METRIC_COUNT; i++) {
-        MetricType mt = (MetricType)g_config.order[i];
-        if (mt < 0 || mt >= METRIC_COUNT) continue;
-        if (!g_config.metrics[mt].enabled) continue;
-        int h_len = 5;
-        const char* title = hud_title_for(mt, nullptr, &h_len);
-        t_w[n] = (float)strlen(title) * fs * 0.72f;
-        v_w[n] = (float)h_len * char_w;
-        float item_w = t_w[n] + gap_title_val + v_w[n];
-        if (lines == 0) lines = 1;
-        if (cursor > 0.0f && cursor + sep_w + item_w > max_w) {
-            line_w[lines - 1] = cursor;
-            lines++;
-            cursor = 0.0f;
+    const bool edge = c.hud_layout == HUD_EDGE;
+    if (c.bg_visible && edge) {
+        ctx->bg_panel = hud_rect(domain, pc, panel, "psvhHudBg", p.x - hud::edge_pad, p.y, p.w + 2 * hud::edge_pad, p.h,
+            c.bg_r, c.bg_g, c.bg_b, c.bg_opacity, true);
+    } else if (c.bg_visible) {
+        float x = hud::maxf(0, p.x - 12), y = hud::maxf(0, p.y - 6);
+        ctx->bg_panel = hud_rect(domain, pc, panel, "psvhHudBg", x, y,
+            hud::limit(p.x + p.w + 12, 1920) - x, hud::limit(p.y + p.h + 6, 1080) - y,
+            c.bg_r, c.bg_g, c.bg_b, c.bg_opacity, true);
+    }
+    const bool classic = c.hud_font == FONT_CLASSIC;
+    auto* font = CreateUIFont(c.font_size, classic ? 1 : 0,
+                             classic ? 900 : c.hud_font == FONT_REGULAR ? 0 : 2);
+    const float fs = (float)c.font_size, h = fs * 1.28f;
+    char name[48];
+    for (int i = 0; i < p.count; ++i) {
+        const auto& it = p.items[i];
+        const auto mt = it.type;
+        const auto& m = c.metrics[mt];
+        const auto& def = hud::metrics[mt];
+        if (edge && i && p.items[i - 1].row == it.row) {
+            hud_rect(domain, pc, panel, "psvhHudDivider", it.x - fs * hud::gutter_em / 2,
+                it.y + (h - fs * .72f) / 2, 1.0f, fs * .72f, 1, 1, 1, .43f, true);
         }
-        if (cursor > 0.0f) cursor += sep_w;
-        x_in_line[n] = cursor;
-        line_of[n] = lines - 1;
-        cursor += item_w;
-        items[n] = mt;
-        n++;
-    }
-    if (n == 0) return;
-    line_w[lines - 1] = cursor;
-
-    const float block_h = (float)lines * row_h;
-    float block_y = g_config.position_vertical == 1
-        ? 1080.0f - block_h - g_config.offset_y : g_config.offset_y;
-    if (block_y < 0.0f) block_y = 0.0f;
-
-    float line_x[METRIC_COUNT];
-    float min_x = 1920.0f, max_r = 0.0f;
-    for (int l = 0; l < lines; l++) {
-        if (g_config.position_horizontal == 1)      line_x[l] = (1920.0f - line_w[l]) * 0.5f;
-        else if (g_config.position_horizontal == 2) line_x[l] = 1920.0f - line_w[l] - g_config.offset_x;
-        else                                        line_x[l] = g_config.offset_x;
-        if (line_x[l] < 0.0f) line_x[l] = 0.0f;
-        if (line_x[l] < min_x) min_x = line_x[l];
-        if (line_x[l] + line_w[l] > max_r) max_r = line_x[l] + line_w[l];
-    }
-
-    ctx->bg_panel = nullptr;
-    if (g_config.bg_visible) {
-        ctx->bg_panel = mono_object_new(domain, panel_class);
-        if (ctx->bg_panel) {
-            mono_runtime_object_init(ctx->bg_panel);
-            Set_Property(panel_class, ctx->bg_panel, "Name", mono_string_new(domain, "id_onion_overlay_bg"));
-            Set_Property(panel_class, ctx->bg_panel, "X", min_x - 12.0f);
-            Set_Property(panel_class, ctx->bg_panel, "Y", block_y - 6.0f);
-            Set_Property(panel_class, ctx->bg_panel, "Width", max_r - min_x + 24.0f);
-            Set_Property(panel_class, ctx->bg_panel, "Height", block_h + 12.0f);
-            MonoObject* bg_color = CreateUIColor(g_config.bg_r, g_config.bg_g, g_config.bg_b, g_config.bg_opacity);
-            if (bg_color) Set_Property_Invoke(panel_class, ctx->bg_panel, "BackgroundColor", bg_color);
-            Set_Property(panel_class, ctx->bg_panel, "BackgroundVisibility", true);
-            Set_Property(panel_class, ctx->bg_panel, "BackgroundOpacity", 1.0f);
-            Set_Property(panel_class, ctx->bg_panel, "BackgroundStyle", 1);
-            Widget_Append_Child(root_widget, ctx->bg_panel);
-        }
-    }
-
-    /* Luot 2: tao widget. */
-    for (int k = 0; k < n; k++) {
-        MetricType mt = items[k];
-        const char* def_val = "--";
-        const char* title = hud_title_for(mt, &def_val, nullptr);
-        const float x = line_x[line_of[k]] + x_in_line[k];
-        const float y = block_y + (float)line_of[k] * row_h;
         const char* key = metric_type_to_str(mt);
-        char name[64];
-
-        if (x_in_line[k] > 0.0f) {
-            snprintf(name, sizeof(name), "id_%s_scell", key);
-            MonoObject* scell = create_hud_cell(domain, panel_class, root_widget, name,
-                                                x - sep_w, y, sep_w, row_h);
-            ctx->sep_cells[mt] = scell;
-            if (scell) {
-                snprintf(name, sizeof(name), "id_%s_sep", key);
-                create_hud_label(domain, label_class, scell, name,
-                                 sep_w * 0.36f, 0.0f, sep_w, row_h, "|", hud_font,
-                                 0.55f, 0.60f, 0.68f, 1.0f);
-            }
-        }
-
         snprintf(name, sizeof(name), "id_%s_tcell", key);
-        MonoObject* tcell = create_hud_cell(domain, panel_class, root_widget, name,
-                                            x, y, t_w[k], row_h);
-        ctx->title_cells[mt] = tcell;
-        if (tcell) {
+        auto* title = create_hud_cell(domain, pc, panel, name, it.x, it.y, it.title, h);
+        ctx->title_cells[mt] = title;
+        if (title) {
             snprintf(name, sizeof(name), "id_%s_lbl", key);
-            create_hud_label(domain, label_class, tcell, name,
-                             0.0f, 0.0f, t_w[k], row_h, title, hud_font,
-                             g_config.metrics[mt].r, g_config.metrics[mt].g,
-                             g_config.metrics[mt].b, 1.0f);
+            create_hud_label(domain, lc, title, name, 0, 0, it.title, h, def.name, font, m.r, m.g, m.b);
         }
-
-        snprintf(name, sizeof(name), "id_%s_vcell", key);
-        MonoObject* vcell = create_hud_cell(domain, panel_class, root_widget, name,
-                                            x + t_w[k] + gap_title_val, y, v_w[k], row_h);
-        ctx->metric_cells[mt] = vcell;
-        if (vcell) {
-            snprintf(name, sizeof(name), "id_%s_val", key);
-            ctx->metric_val_labels[mt] = create_hud_label(domain, label_class, vcell, name,
-                                                          0.0f, 0.0f, v_w[k], row_h,
-                                                          def_val, hud_font,
-                                                          g_config.metrics[mt].vr, g_config.metrics[mt].vg,
-                                                          g_config.metrics[mt].vb, 1.0f);
-        }
-    }
-    ctx->active_metric_count = n;
-    LOG_INFO("HUD ngang: %d chi so, %d dong, Y=%.1f", n, lines, block_y);
-}
-
-static void build_hud(MonoDomain* domain, MonoImage* pui_img,
-                      MonoClass* widget_class, MonoClass* panel_class, MonoClass* label_class,
-                      MonoObject* root_widget, OverlayHudContext* ctx) {
-    if (!domain || !root_widget || !panel_class || !label_class || !ctx) return;
-
-    for (int i = 0; i < METRIC_COUNT; i++) {
-        ctx->title_cells[i] = nullptr;
-        ctx->metric_cells[i] = nullptr;
-        ctx->metric_val_labels[i] = nullptr;
-        ctx->sep_cells[i] = nullptr;
-    }
-    ctx->hud_root = nullptr;
-    ctx->bg_panel = nullptr;
-    ctx->active_metric_count = 0;
-
-    if (!g_config.enabled) {
-        LOG_INFO("Overlay is disabled in config. Skipping HUD creation.");
-        return;
-    }
-
-    /* Build all HUD widgets inside a DETACHED 1920x1080 container first (pinned on
-     * stack via ctx->hud_root), then append to live root_widget in ONE atomic call! */
-    MonoObject* hroot = mono_object_new(domain, panel_class);
-    if (!hroot) return;
-    ctx->hud_root = hroot;
-    mono_runtime_object_init(hroot);
-    Set_Property(panel_class, hroot, "Name", mono_string_new(domain, "id_psvh_hud_root"));
-    Set_Property(panel_class, hroot, "X", 0.0f);
-    Set_Property(panel_class, hroot, "Y", 0.0f);
-    Set_Property(panel_class, hroot, "Width", 1920.0f);
-    Set_Property(panel_class, hroot, "Height", 1080.0f);
-    Set_Property(panel_class, hroot, "BackgroundVisibility", false);
-
-    /* PSVIETHOA: xep COT DOC kieu MSI Afterburner / RTSS thay vi mot thanh
-     * ngang chay het be rong man hinh. Moi do mot dong:
-     *
-     *     [NHAN]   [gia tri]
-     *
-     * Nhan canh trai trong cot nhan, gia tri canh trai trong cot gia tri,
-     * hai cot deu rong bang phan tu dai nhat nen cac dong thang hang. Khong
-     * con dau "|" vi xep doc thi khong can ngan cach. */
-    const float row_h = (float)g_config.font_size * 1.28f;
-    float block_y = 0.0f;  // dat sau khi biet so dong
-
-    // 2. Font
-    MonoObject* hud_font = CreateUIFont(g_config.font_size, 1, 900);
-    if (g_config.hud_layout == 1) {
-        build_hud_horizontal(domain, panel_class, label_class, hroot, ctx, hud_font);
-        Widget_Append_Child(root_widget, hroot);
-        return;
-    }
-    float scale = (float)g_config.font_size / 18.0f;
-    float char_w = (float)g_config.font_size * 0.70f;
-    float gap_title_val = 8.0f * scale;
-    float label_margin_top = (g_config.bar_height - (float)g_config.font_size) * 0.5f - 1.0f;
-    if (label_margin_top < 0.0f) label_margin_top = 0.0f;
-
-    // Calculate total width of enabled metrics
-    float total_content_w = 0.0f;
-    int enabled_count = 0;
-    float title_widths[METRIC_COUNT] = {0};
-    float val_widths[METRIC_COUNT] = {0};
-
-    for (int i = 0; i < METRIC_COUNT; i++) {
-        MetricType mt = (MetricType)g_config.order[i];
-        if (mt < 0 || mt >= METRIC_COUNT) continue;
-        if (!g_config.metrics[mt].enabled) continue;
-
-        const char* title = "";
-        int val_len = 0;
-        switch (mt) {
-            case METRIC_FPS:      title = "FPS";  val_len = 5; break;
-            case METRIC_CPU:      title = "CPU";  val_len = 5; break;
-            case METRIC_CPU_LOAD: title = "LOAD"; val_len = 5; break;
-            case METRIC_CPU_CLK:  title = "CCLK"; val_len = 9; break;
-            case METRIC_GPU:      title = "GPU";  val_len = 5; break;
-            case METRIC_GPU_CLK:  title = "GCLK"; val_len = 9; break;
-            case METRIC_RAM:      title = "RAM";  val_len = 10; break;
-            case METRIC_VRAM:     title = "VRAM"; val_len = 9; break;
-            case METRIC_SSD:      title = "SSD";  val_len = 5; break;
-            case METRIC_FAN:      title = "FAN";  val_len = 5; break;
-            case METRIC_POWER:    title = "PWR";  val_len = 6; break;
-            case METRIC_IP:       title = "IP";   val_len = 16; break;
-            default: break;
-        }
-        float t_w = (float)strlen(title) * char_w + 6.0f * scale;
-        float v_w = (float)val_len * char_w + 8.0f * scale;
-
-        title_widths[mt] = t_w;
-        val_widths[mt] = v_w;
-        enabled_count++;
-    }
-
-    /* Hai cot rong bang phan tu dai nhat -> cac dong thang hang nhau. */
-    float title_col_w = 0.0f, value_col_w = 0.0f;
-    for (int i = 0; i < METRIC_COUNT; i++) {
-        MetricType mt = (MetricType)g_config.order[i];
-        if (mt < 0 || mt >= METRIC_COUNT) continue;
-        if (!g_config.metrics[mt].enabled) continue;
-        if (title_widths[mt] > title_col_w) title_col_w = title_widths[mt];
-        if (val_widths[mt] > value_col_w) value_col_w = val_widths[mt];
-    }
-    total_content_w = title_col_w + gap_title_val + value_col_w;
-
-    /* PSVIETHOA: le hoan toan do offset_x/offset_y quyet dinh, khong con
-     * cong them 24px cung nhu ban goc — co vay dat offset nho moi that su
-     * sat duoc vao goc man hinh. Goc duoi/phai thi le tinh nguoc vao trong.
-     *
-     * Bon goc = pos_v (0 tren / 1 duoi) x pos_h (0 trai / 2 phai);
-     * pos_h = 1 van la canh giua neu ai muon. */
-    const float block_h = (float)enabled_count * row_h;
-    if (g_config.position_vertical == 1) {   // duoi
-        block_y = 1080.0f - block_h - g_config.offset_y;
-    } else {                                  // tren
-        block_y = g_config.offset_y;
-    }
-    if (block_y < 0.0f) block_y = 0.0f;
-
-    float origin_x;
-    if (g_config.position_horizontal == 1) {        // giua
-        origin_x = (1920.0f - total_content_w) * 0.5f;
-    } else if (g_config.position_horizontal == 2) { // phai
-        origin_x = 1920.0f - total_content_w - g_config.offset_x;
-    } else {                                        // trai
-        origin_x = g_config.offset_x;
-    }
-    if (origin_x < 0.0f) origin_x = 0.0f;
-
-    /* PSVIETHOA: mac dinh KHONG co nen — chu doc duoc nho vien bong cua
-     * chinh Label (EnableThemedTextShadow), dung cach RTSS lam. Van giu
-     * duong ve nen de cai nut bat/tat tren trang web khong thanh nut chet;
-     * neu co bat thi tam nen chi om lay khoi chu chu khong keo het be rong
-     * man hinh nhu ban goc. */
-    ctx->bg_panel = nullptr;
-    if (g_config.bg_visible) {
-        ctx->bg_panel = mono_object_new(domain, panel_class);
-        if (ctx->bg_panel) {
-            mono_runtime_object_init(ctx->bg_panel);
-            Set_Property(panel_class, ctx->bg_panel, "Name", mono_string_new(domain, "id_onion_overlay_bg"));
-            Set_Property(panel_class, ctx->bg_panel, "X", origin_x - 10.0f);
-            Set_Property(panel_class, ctx->bg_panel, "Y", block_y - 6.0f);
-            Set_Property(panel_class, ctx->bg_panel, "Width", total_content_w + 20.0f);
-            Set_Property(panel_class, ctx->bg_panel, "Height", block_h + 12.0f);
-
-            MonoObject* bg_color = CreateUIColor(g_config.bg_r, g_config.bg_g, g_config.bg_b, g_config.bg_opacity);
-            if (bg_color) {
-                Set_Property_Invoke(panel_class, ctx->bg_panel, "BackgroundColor", bg_color);
+        float vx = it.x + it.title;
+        if (mt == METRIC_FPS && c.hud_font == FONT_DIGITAL) {
+            // One fixed set of 3 x 7 bars. Only switch segments that changed.
+            const float unit = fs * 0.085f;
+            bool complete = true;
+            for (int k = 0; k < 21; ++k) {
+                const auto& seg = hud::segments[k % 7];
+                snprintf(name, sizeof(name), "psvhDigit%d", k);
+                ctx->segments[k] = hud_rect(domain, pc, panel, name,
+                    vx + (8 * (k / 7) + seg.x) * unit, it.y + (h - 11 * unit) / 2 + seg.y * unit,
+                    seg.w * unit, seg.h * unit, m.vr, m.vg, m.vb, 1, false);
+                if (!ctx->segments[k]) complete = false;
             }
-            Set_Property(panel_class, ctx->bg_panel, "BackgroundVisibility", true);
-            Set_Property(panel_class, ctx->bg_panel, "BackgroundOpacity", 1.0f);
-            Set_Property(panel_class, ctx->bg_panel, "BackgroundStyle", 1);
-            Widget_Append_Child(hroot, ctx->bg_panel);
+            if (complete) {
+                set_digits(*ctx, pc, "--");
+                continue;
+            }
+            ctx->segments[0] = nullptr; // Fall back to native text on allocation failure.
+        }
+        snprintf(name, sizeof(name), "id_%s_vcell", key);
+        auto* value = create_hud_cell(domain, pc, panel, name, vx, it.y, it.value, h);
+        ctx->metric_cells[mt] = value;
+        if (value) {
+            snprintf(name, sizeof(name), "id_%s_val", key);
+            ctx->metric_val_labels[mt] = create_hud_label(domain, lc, value, name, 0, 0,
+                it.value, h, def.placeholder, font, m.vr, m.vg, m.vb);
+            ctx->cache[mt].remember(def.placeholder);
         }
     }
-
-    // 3. Create items in configured order with separate cells for Title and Value
-    int placed_count = 0;
-    for (int i = 0; i < METRIC_COUNT; i++) {
-        MetricType mt = (MetricType)g_config.order[i];
-        if (mt < 0 || mt >= METRIC_COUNT) continue;
-        if (!g_config.metrics[mt].enabled) continue;
-
-        const char* title = "";
-        const char* def_val = "--";
-        switch (mt) {
-            case METRIC_FPS:      title = "FPS";  def_val = "--"; break;
-            case METRIC_CPU:      title = "CPU";  def_val = "--°C"; break;
-            case METRIC_CPU_LOAD: title = "LOAD"; def_val = "--%"; break;
-            case METRIC_CPU_CLK:  title = "CCLK"; def_val = "---- MHz"; break;
-            case METRIC_GPU:      title = "GPU";  def_val = "--°C"; break;
-            case METRIC_GPU_CLK:  title = "GCLK"; def_val = "---- MHz"; break;
-            case METRIC_RAM:      title = "RAM";  def_val = "-- GB"; break;
-            case METRIC_VRAM:     title = "VRAM"; def_val = "-- GB"; break;
-            case METRIC_SSD:      title = "SSD";  def_val = "--°C"; break;
-            case METRIC_FAN:      title = "FAN";  def_val = "--%"; break;
-            case METRIC_POWER:    title = "PWR";  def_val = "--- W"; break;
-            case METRIC_IP:       title = "IP";   def_val = "---.---.---.---"; break;
-            default: break;
-        }
-
-        /* Gia tri thuong mau VANG. Rieng nhiet va LOAD thi mau nay chi la
-         * mau luc moi dung widget — moi lan cap nhat set_value_leveled()
-         * ghi de bang mau theo cap do. */
-        float vr = g_config.metrics[mt].vr, vg = g_config.metrics[mt].vg,
-              vb = g_config.metrics[mt].vb;
-
-        const float row_y = block_y + (float)placed_count * row_h;
-
-        // 1. O chua NHAN, gan vao container hroot
-        char title_cell_name[64];
-        snprintf(title_cell_name, sizeof(title_cell_name), "id_%s_tcell", metric_type_to_str(mt));
-        MonoObject* tcell = create_hud_cell(domain, panel_class, hroot, title_cell_name,
-                                            origin_x, row_y, title_col_w, row_h);
-        ctx->title_cells[mt] = tcell;
-        if (tcell) {
-            char title_name[64];
-            snprintf(title_name, sizeof(title_name), "id_%s_lbl", metric_type_to_str(mt));
-            create_hud_label(domain, label_class, tcell, title_name,
-                             0.0f, 0.0f, title_col_w, row_h,
-                             title, hud_font,
-                             g_config.metrics[mt].r, g_config.metrics[mt].g, g_config.metrics[mt].b, 1.0f);
-        }
-
-        // 2. O chua GIA TRI, cung dong, lech sang phai mot cot
-        char val_cell_name[64];
-        snprintf(val_cell_name, sizeof(val_cell_name), "id_%s_vcell", metric_type_to_str(mt));
-        MonoObject* vcell = create_hud_cell(domain, panel_class, hroot, val_cell_name,
-                                            origin_x + title_col_w + gap_title_val, row_y,
-                                            value_col_w, row_h);
-        ctx->metric_cells[mt] = vcell;
-        if (vcell) {
-            char val_name[64];
-            snprintf(val_name, sizeof(val_name), "id_%s_val", metric_type_to_str(mt));
-            ctx->metric_val_labels[mt] = create_hud_label(domain, label_class, vcell, val_name,
-                                                          0.0f, 0.0f, value_col_w, row_h,
-                                                          def_val, hud_font,
-                                                          vr, vg, vb, 1.0f);
-        }
-
-        /* Khong con o ngan cach "|": xep doc thi khong can. */
-        ctx->sep_cells[mt] = nullptr;
-        placed_count++;
-    }
-
-    ctx->active_metric_count = placed_count;
-    Widget_Append_Child(root_widget, hroot);
-    LOG_INFO("HUD doc: %d dong, X=%.1f Y=%.1f, cot nhan=%.1f cot gia tri=%.1f",
-             placed_count, origin_x, block_y, title_col_w, value_col_w);
-    (void)label_margin_top;
-    (void)scale;
-}
-
-static float parse_float_simple(const char* s) {
-    if (!s) return 0.0f;
-    float res = 0.0f;
-    float fact = 1.0f;
-    bool point = false;
-    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
-    for (; *s; s++) {
-        if (*s == '.') {
-            point = true;
-            continue;
-        }
-        int d = *s - '0';
-        if (d >= 0 && d <= 9) {
-            if (point) fact /= 10.0f;
-            res = res * 10.0f + (float)d;
-        } else {
-            break;
-        }
-    }
-    return res * fact;
+    Widget_Append_Child(root, panel);
 }
 
 struct OrbisKernelTimespec {
@@ -915,22 +605,54 @@ struct DceIoctlArg {
 };
 
 static int s_dce_fd = -1;
-static uint64_t s_prev_flip_count = 0;
-static uint64_t s_prev_time_ns = 0;
-static float s_dce_fps = 0.0f;
-static bool s_dce_logged_open = false;
+static hud::FrameCounter s_counter;
+static int s_dce_retry = 0;
+static int s_path = -1, s_probe = 0;
+static int s_fps_now = 0, s_fps_source = 0;
+
+static HudReadings s_readings = {0, 0, -1};
+static bool s_readings_busy;
+bool psvh_readings(HudReadings* out) {
+    if (__atomic_test_and_set(&s_readings_busy, __ATOMIC_ACQUIRE)) return false;
+    *out = s_readings;
+    __atomic_clear(&s_readings_busy, __ATOMIC_RELEASE);
+    return true;
+}
+
+static void publish_readings() {
+    if (__atomic_test_and_set(&s_readings_busy, __ATOMIC_ACQUIRE)) return;
+    s_readings = {g_psvh_cpu_temp, g_psvh_soc_temp, g_psvh_fan_pct,
+                  psvh_fan_current_target(), psvh_fan_system_target(), g_config.fan_target,
+                  s_fps_now, s_fps_source, psvh_fan_status(), g_config.fan_auto};
+    __atomic_clear(&s_readings_busy, __ATOMIC_RELEASE);
+}
+
+static void reset_fps() {
+    if (s_dce_fd >= 0) __syscall(6, s_dce_fd);
+    s_dce_fd = -1;
+    s_counter = {};
+    s_path = -1;
+    s_probe = s_dce_retry = s_fps_now = s_fps_source = 0;
+}
+
+static uint64_t sample_clock(int id) {
+    OrbisKernelTimespec ts = {};
+    if (!sceKernelClockGettime || sceKernelClockGettime(id, &ts) != 0) {
+        if (__syscall(232 /* clock_gettime */, id, &ts) != 0) return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 static bool s_dce_logged_ioctl = false;
-static int s_fps_source_logged = -1;
 
 static float sample_dce_hardware_fps(void) {
     if (!ptr_syscall) return 0.0f;
-    if (s_dce_fd < 0 && !s_dce_logged_open) {
+    if (s_dce_retry > 0) { --s_dce_retry; return 0; }
+    if (s_dce_fd < 0) {
         s_dce_fd = (int)__syscall(5 /* SYS_open */, "/dev/dce", 2 /* O_RDWR */, 0);
         if (s_dce_fd < 0) {
             s_dce_fd = (int)__syscall(5 /* SYS_open */, "/dev/dce", 0 /* O_RDONLY */, 0);
         }
-        LOG_INFO("DCE: open(/dev/dce) -> fd=%d", s_dce_fd);
-        s_dce_logged_open = true;
     }
     if (s_dce_fd >= 0) {
         uint8_t out[0x60];
@@ -957,123 +679,58 @@ static float sample_dce_hardware_fps(void) {
             if (sys_rc == 0) rc = 0;
         }
 
+        uint64_t flips = 0;
+        memcpy(&flips, out + 8, sizeof(flips));
         if (!s_dce_logged_ioctl) {
-            uint64_t initial_count = *(uint64_t*)(out + 8);
-            LOG_INFO("DCE: ioctl result rc=%d, initial flip_count=%llu (sys_ioctl=%p)",
-                     rc, (unsigned long long)initial_count, (void*)sys_ioctl);
+            LOG_INFO("DCE: sample rc=%d, initial flip_count=%llu", rc, (unsigned long long)flips);
             s_dce_logged_ioctl = true;
         }
-
-        if (rc == 0) {
-            uint64_t flip_count = *(uint64_t*)(out + 8);
-            struct { long tv_sec; long tv_nsec; } ts = {0, 0};
-            // FreeBSD CLOCK_MONOTONIC is 4 (not 1!). 1 is CLOCK_VIRTUAL.
-            if (sceKernelClockGettime) {
-                sceKernelClockGettime(4 /* CLOCK_MONOTONIC */, &ts);
-            } else {
-                __syscall(232 /* SYS_clock_gettime */, 4, &ts);
-            }
-            if (ts.tv_sec == 0 && ts.tv_nsec == 0) {
-                if (sceKernelClockGettime) {
-                    sceKernelClockGettime(0 /* CLOCK_REALTIME */, &ts);
-                } else {
-                    __syscall(232, 0, &ts);
-                }
-            }
-            uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-
-            if (s_prev_time_ns != 0 && now_ns > s_prev_time_ns) {
-                double dt = (double)(now_ns - s_prev_time_ns) * 1e-9;
-                if (dt >= 0.20) {
-                    if (flip_count >= s_prev_flip_count) {
-                        uint64_t delta = flip_count - s_prev_flip_count;
-                        float raw = (float)((double)delta / dt);
-                        if (raw >= 0.0f && raw <= 245.0f) {
-                            s_dce_fps = raw;
-                        }
-                    }
-                    s_prev_flip_count = flip_count;
-                    s_prev_time_ns = now_ns;
-                }
-            } else {
-                s_prev_flip_count = flip_count;
-                s_prev_time_ns = now_ns;
-            }
-            return s_dce_fps;
-        }
+        if (rc == 0) return s_counter.sample(flips, sample_clock(4 /* CLOCK_MONOTONIC */));
+        __syscall(6, s_dce_fd);
+        s_dce_fd = -1;
     }
-    return 0.0f;
+    s_counter = {};
+    s_dce_retry = 9; // retry in about 5 seconds, including transient open failures
+    return 0;
 }
 
-static float get_fps_reading(void) {
-    if (!ptr_syscall) return 0.0f;
-
-    // 1. Try reading OnionHEN / kstuff seqlock sampler file
-    const char* sample_paths[] = {
-        "/system_tmp/onionhen/fps_sample",
-        "/system_tmp/fps_sample"
+static float get_fps_reading() {
+    static const char* const paths[] = {
+        "/system_tmp/onionhen/fps_sample", "/system_tmp/fps_sample",
+        "/system_tmp/ps5_fps.txt", "/system_tmp/fps.txt", "/data/overlay/fps.txt"
     };
-    for (size_t i = 0; i < sizeof(sample_paths) / sizeof(sample_paths[0]); i++) {
-        long fd = __syscall(5, sample_paths[i], 0 /* O_RDONLY */, 0);
-        if (fd >= 0) {
-            uint8_t buf[128] = {0};
-            long n = __syscall(3, fd, buf, sizeof(buf));
+    s_fps_source = 0;
+    if (!ptr_syscall) return 0;
+    // Probe absent files every other second, sample an active producer twice per second.
+    bool probe = s_probe == 0;
+    s_probe = probe ? 3 : s_probe - 1;
+    if (probe || s_path >= 0) {
+        const int64_t now = sample_clock(0 /* CLOCK_REALTIME */) / 1000000000ULL;
+        for (int i = 0; i < (int)(sizeof(paths) / sizeof(*paths)); ++i) {
+            if (!probe && s_path != i) continue;
+            long fd = __syscall(5, paths[i], 0, 0);
+            if (fd < 0) continue;
+            struct stat st = {};
+            unsigned char data[129] = {};
+            long n = 0;
+            if (__syscall(189 /* fstat */, fd, &st) == 0 && hud::fresh(st.st_mtime, now))
+                n = __syscall(3, fd, data, sizeof(data) - 1);
             __syscall(6, fd);
-            if (n >= 32) {
-                uint32_t magic = *(uint32_t*)buf;
-                if (magic == 0x4F465053u) { /* 'OFPS' */
-                    uint8_t valid = buf[12];
-                    if (valid) {
-                        float fps = *(float*)(buf + 16);
-                        if (fps > 0.0f && fps <= 245.0f) {
-                            if (s_fps_source_logged != 1) {
-                                LOG_INFO("FPS source: seqlock file %s (fps=%.1f)", sample_paths[i], fps);
-                                s_fps_source_logged = 1;
-                            }
-                            return fps;
-                        }
-                    }
-                }
+            if (n <= 0) continue;
+            float f = i < 2 ? hud::read_sample(data, (size_t)n) : hud::read_text((const char*)data);
+            if (f > 0) {
+                s_path = i;
+                s_fps_source = i < 2 ? 1 : 2;
+                s_counter = {};
+                return f;
             }
         }
+        if (s_path >= 0) s_probe = 0;
+        s_path = -1;
     }
-
-    // 2. Try reading /system_tmp or /data txt files
-    const char* txt_paths[] = {
-        "/system_tmp/ps5_fps.txt",
-        "/system_tmp/fps.txt",
-        "/data/overlay/fps.txt"
-    };
-    for (size_t i = 0; i < sizeof(txt_paths) / sizeof(txt_paths[0]); i++) {
-        long fd = __syscall(5, txt_paths[i], 0 /* O_RDONLY */, 0);
-        if (fd >= 0) {
-            char txt[32] = {0};
-            long n = __syscall(3, fd, txt, sizeof(txt) - 1);
-            __syscall(6, fd);
-            if (n > 0) {
-                float f = parse_float_simple(txt);
-                if (f > 0.0f && f <= 245.0f) {
-                    if (s_fps_source_logged != 2) {
-                        LOG_INFO("FPS source: txt file %s (fps=%.1f)", txt_paths[i], f);
-                        s_fps_source_logged = 2;
-                    }
-                    return f;
-                }
-            }
-        }
-    }
-
-    // 3. Hardware Display Controller Engine fallback (/dev/dce flip counter)
-    float dce_fps = sample_dce_hardware_fps();
-    if (dce_fps > 0.0f && dce_fps <= 245.0f) {
-        if (s_fps_source_logged != 3) {
-            LOG_INFO("FPS source: /dev/dce hardware flips active (fps=%.1f)", dce_fps);
-            s_fps_source_logged = 3;
-        }
-        return dce_fps;
-    }
-
-    return 0.0f;
+    float f = sample_dce_hardware_fps();
+    if (f > 0) s_fps_source = 3; // Display flips can differ from game-rendered FPS.
+    return f;
 }
 
 static void* payload_thread_main(void* arg) {
@@ -1145,7 +802,7 @@ static void* payload_thread_main(void* arg) {
     };
     LOG_INFO("Attached worker pthread (%p) to Mono Root Domain (%p)", attached_mono_thread, Root_Domain);
 
-    // Load Core dll and patch main thread check
+    // The shell's own main-thread check stays active: nothing is drawn from here.
     LOG_INFO("Loading Sce.PlayStation.Core.dll...");
     Core_img = getDLLimage("Sce.PlayStation.Core.dll");
     if (!Core_img) {
@@ -1153,8 +810,6 @@ static void* payload_thread_main(void* arg) {
         detach_mono_worker();
         return nullptr;
     }
-    LOG_INFO("Patching Main thread Check in Core.dll...");
-    Patch_Main_thread_Check(Core_img);
 
     LOG_INFO("Loading PUI and AppSystem assemblies...");
     for (int retry = 0; retry < 15 && (!pui_img || !AppSystem_img); retry++) {
@@ -1206,6 +861,7 @@ static void* payload_thread_main(void* arg) {
 
     // Doc cau hinh tu /data/PSVIETHOA/config.ini (chua co thi tao mac dinh)
     config_load(&g_config, PSVH_CONFIG_PATH);
+    config_init_snapshot();
     psvh_lang_refresh(); /* tieng Viet neu may de tieng Viet, con lai tieng Anh */
 
     // Launch embedded HTTP web server on non-standard port (default 8386, configurable in config.ini)
@@ -1216,6 +872,10 @@ static void* payload_thread_main(void* arg) {
     } else {
         LOG_WARN("pthread_create_addr is null; cannot start web server");
     }
+
+    /* Without the UI thread nothing is drawn. The web page and voice still work. */
+    const bool can_draw = psvh_ui_install();
+    if (!can_draw) LOG_ERROR("No access to the UI thread: menu, HUD and subtitles stay off");
 
     LOG_INFO("Overlay ready! Entering continuous game monitoring loop in SceShellUI...");
 
@@ -1233,29 +893,31 @@ static void* payload_thread_main(void* arg) {
     /* PSVIETHOA: nhip thich ung (32 ms khi mo Menu/Editor, 80 ms khi choi game)
      * va chi do nhiet/kiem tra Scene moi ~1 giay de nhe va muot tren Slim & Pro. */
     int metric_accum_ms = 1000; /* trigger immediate sample & scene check on tick 0 */
+    int fps_accum_ms = 500;
     bool attached_to_game = false;
     MonoObject* last_attached_scene = nullptr;
     MonoObject* root_widget = nullptr;
     char live_ip[24] = "127.0.0.1";
+    uint64_t last_pass = sample_clock(4 /* CLOCK_MONOTONIC */);
 
     while (true) {
         if (g_should_unload) {
             LOG_INFO("Unload requested via Web UI! Cleaning up HUD and exiting payload thread...");
             if (attached_to_game && root_widget) {
-                psvh_cheat_menu_destroy(root_widget, widget_class);
-                psvh_tm_overlay_destroy(widget_class);
-                destroy_hud(root_widget, &hud_ctx, widget_class);
+                psvh_ui([&] {
+                    psvh_cheat_menu_destroy(root_widget, widget_class);
+                    psvh_tm_overlay_destroy(widget_class);
+                    destroy_hud(root_widget, &hud_ctx, widget_class);
+                });
             }
+            psvh_ui_remove();
             memset(&hud_ctx, 0, sizeof(hud_ctx));
             memset(&cheat_menu_roots, 0, sizeof(cheat_menu_roots));
             memset(&tm_roots, 0, sizeof(tm_roots));
             game_str = nullptr;
             last_attached_scene = nullptr;
             root_widget = nullptr;
-            if (s_dce_fd >= 0) {
-                __syscall(6 /* SYS_close */, s_dce_fd);
-                s_dce_fd = -1;
-            }
+            reset_fps();
             web_server_stop();
             /* PSVIETHOA: tra tay cam lai — de handle mo thi payload nap sau
              * khong mo duoc tay cam loai thuong nua. */
@@ -1271,11 +933,14 @@ static void* payload_thread_main(void* arg) {
         }
 
         const bool one_sec = (metric_accum_ms >= 1000);
-        if (one_sec) metric_accum_ms = 0;
+        if (one_sec) metric_accum_ms %= 1000;
+        bool rebuild = false;
+        if (config_refresh(&rebuild)) psvh_lang_refresh();
+        bool built = false;
 
         /* Chi goi FindContainerSceneByPath("Game") moi ~1 giay thay vi 20 lan/giay
          * de giam >90% chi phi mono_runtime_invoke tren ca PS5 Slim & PS5 Pro. */
-        if (one_sec) {
+        if (one_sec && can_draw) psvh_ui([&] {
             void* scene_args[1] = { game_str };
             MonoObject* exc = nullptr;
             MonoObject* game_scene = mono_runtime_invoke(find_scene, nullptr, scene_args, &exc);
@@ -1287,19 +952,23 @@ static void* payload_thread_main(void* arg) {
                     psvh_tm_overlay_destroy(widget_class);
                     destroy_hud(root_widget, &hud_ctx, widget_class);
                 }
+                attached_to_game = false;
+                last_attached_scene = nullptr;
+                reset_fps();
                 root_widget = mono_runtime_invoke(get_root, game_scene, nullptr, &exc);
 
                 if (root_widget) {
                     LOG_INFO("Game RootWidget: %p. Building dynamic HUD...", root_widget);
-                    build_hud(Root_Domain, pui_img, widget_class, panel_class, label_class, root_widget, &hud_ctx);
+                    build_hud(Root_Domain, panel_class, label_class, root_widget, &hud_ctx);
                     last_attached_scene = game_scene;
                     attached_to_game = true;
-                    g_config_changed = false;
+                    built = true;
                     LOG_INFO("HUD attached to Game Scene RootWidget successfully!");
                 }
             } else if (!game_scene && attached_to_game) {
                 /* Game closed */
                 LOG_INFO("Game closed, cleaning up HUD...");
+                reset_fps();
                 if (root_widget) {
                     psvh_cheat_menu_destroy(root_widget, widget_class);
                     psvh_tm_overlay_destroy(widget_class);
@@ -1309,14 +978,16 @@ static void* payload_thread_main(void* arg) {
                 last_attached_scene = nullptr;
                 root_widget = nullptr;
             }
-        }
+        });
 
         /* Check for live configuration changes requested via Web Settings */
-        if (attached_to_game && g_config_changed && root_widget) {
+        if (attached_to_game && rebuild && !built && root_widget) {
             LOG_INFO("Dynamic configuration change detected! Rebuilding HUD...");
-            destroy_hud(root_widget, &hud_ctx, widget_class);
-            build_hud(Root_Domain, pui_img, widget_class, panel_class, label_class, root_widget, &hud_ctx);
-            g_config_changed = false;
+            psvh_ui([&] {
+                destroy_hud(root_widget, &hud_ctx, widget_class);
+                build_hud(Root_Domain, panel_class, label_class, root_widget, &hud_ctx);
+            });
+            built = true;
             LOG_INFO("Dynamic HUD rebuild completed");
         }
 
@@ -1324,20 +995,19 @@ static void* payload_thread_main(void* arg) {
          * truoc day quat chi duoc chinh luc dang trong game va HUD bat. */
         if (one_sec) {
             int cpu_now = 0;
-            if (sceKernelGetCpuTemperature) sceKernelGetCpuTemperature(&cpu_now);
+            if (!sceKernelGetCpuTemperature || sceKernelGetCpuTemperature(&cpu_now) != 0 ||
+                !psvh_fan_sensor_valid(cpu_now)) cpu_now = 0;
             g_psvh_cpu_temp = cpu_now;
             int soc_now = 0;
-            if (sceKernelGetSocSensorTemperature &&
-                sceKernelGetSocSensorTemperature(0, &soc_now) == 0)
-                g_psvh_soc_temp = soc_now;
-            else
-                soc_now = 0;
+            if (!sceKernelGetSocSensorTemperature || sceKernelGetSocSensorTemperature(0, &soc_now) != 0 ||
+                !psvh_fan_sensor_valid(soc_now)) soc_now = 0;
+            g_psvh_soc_temp = soc_now;
             int duty_pct = -1;
             if (sceKernelGetCurrentFanDuty) {
                 uint16_t duty = 0;
                 uint64_t chassis = 0;
                 if (sceKernelGetCurrentFanDuty(&duty, &chassis) == 0)
-                    duty_pct = ((int)duty * 100 + 512) / 1024;
+                    duty_pct = psvh_fan_percent(duty);
             }
             g_psvh_fan_pct = duty_pct;
 
@@ -1357,78 +1027,46 @@ static void* payload_thread_main(void* arg) {
                     net_info.ip_address[15] = '\0';
                     snprintf(live_ip, sizeof(live_ip), "%s", net_info.ip_address);
                     snprintf(g_psvh_live_ip, sizeof(g_psvh_live_ip), "%s", net_info.ip_address);
+                } else {
+                    strcpy(live_ip, "127.0.0.1");
+                    strcpy(g_psvh_live_ip, "127.0.0.1");
                 }
             }
         }
 
-        /* Update metrics if attached and overlay is enabled */
-        if (attached_to_game && g_config.enabled && one_sec) {
+        if (built && !hud_ctx.metric_val_labels[METRIC_FPS] && !hud_ctx.segments[0]) reset_fps();
+        const bool sample_frames = fps_accum_ms >= 500 || built;
+        if (sample_frames) {
+            fps_accum_ms = built ? 0 : fps_accum_ms % 500;
+            if (attached_to_game && (hud_ctx.metric_val_labels[METRIC_FPS] || hud_ctx.segments[0])) {
+                float fps = get_fps_reading();
+                s_fps_now = (int)(fps + 0.5f);
+                char value[8] = "--";
+                if (s_fps_now) snprintf(value, sizeof(value), "%d", s_fps_now);
+                if (hud_ctx.segments[0]) set_digits(hud_ctx, panel_class, value);
+                else set_value(hud_ctx, METRIC_FPS, label_class, value);
+            }
+        }
+
+        if (sample_frames || one_sec) publish_readings();
+        if (attached_to_game && g_config.enabled && (one_sec || built)) {
             char buf[32];
 
-            static bool s_logged_hwinfo_sample = false;
-            if (!s_logged_hwinfo_sample) {
-                LOG_INFO("HWINFO first sample pointers: soc_clk=%p, soc_pwr=%p, cpu_core_clk=%p, cpu_freq=%p",
-                         (void*)sceKernelGetSocClock, (void*)sceKernelGetSocPowerConsumption,
-                         (void*)sceKernelGetCpuCoreClock, (void*)sceKernelGetCpuFrequency);
-                if (sceKernelGetSocClock) {
-                    uint32_t dbg_clks[32] = {0};
-                    int rc = sceKernelGetSocClock(dbg_clks);
-                    LOG_INFO("sceKernelGetSocClock rc=%d, GFXCLK[20]=%u MHz, UCLK[23]=%u, FCLK[24]=%u",
-                             rc, dbg_clks[20], dbg_clks[23], dbg_clks[24]);
-                }
-                if (sceKernelGetCpuCoreClock) {
-                    int dbg_cc[16] = {0};
-                    int rc = sceKernelGetCpuCoreClock(dbg_cc);
-                    LOG_INFO("sceKernelGetCpuCoreClock rc=%d, core0=%d MHz, core1=%d MHz", rc, dbg_cc[0], dbg_cc[1]);
-                }
-                if (sceKernelGetCpuFrequency) {
-                    long hz = sceKernelGetCpuFrequency();
-                    LOG_INFO("sceKernelGetCpuFrequency hz=%ld", hz);
-                }
-                if (sceKernelGetSocPowerConsumption) {
-                    uint32_t pwr_dbg[28] = {0};
-                    int rc = sceKernelGetSocPowerConsumption(pwr_dbg);
-                    LOG_INFO("sceKernelGetSocPowerConsumption rc=%d, lane0_mw=%u, lane1_mw=%u, lane2_mw=%u",
-                             rc, pwr_dbg[0], pwr_dbg[3], pwr_dbg[6]);
-                }
-                if (sceKernelGetSocSensorTemperature) {
-                    int s0 = -1, s1 = -1, s2 = -1, s3 = -1;
-                    sceKernelGetSocSensorTemperature(0, &s0);
-                    sceKernelGetSocSensorTemperature(1, &s1);
-                    sceKernelGetSocSensorTemperature(2, &s2);
-                    sceKernelGetSocSensorTemperature(3, &s3);
-                    LOG_INFO("SoC Sensors: ch0(GPU)=%d, ch1=%d, ch2(M.2 SSD)=%d, ch3=%d", s0, s1, s2, s3);
-                }
-                s_logged_hwinfo_sample = true;
-            }
-
-            // FPS
-            if (hud_ctx.metric_val_labels[METRIC_FPS]) {
-                float fps = get_fps_reading();
-                if (fps > 0.5f) {
-                    snprintf(buf, sizeof(buf), "%.0f", fps);
-                } else {
-                    snprintf(buf, sizeof(buf), "--");
-                }
-                Set_Property(label_class, hud_ctx.metric_val_labels[METRIC_FPS], "Text", mono_string_new(Root_Domain, buf));
-            }
-
             /* PSVIETHOA: nhiet CPU vua doc o khoi quat ben tren. */
-            int cpu_temp = g_psvh_cpu_temp;
+            const int cpu_temp = g_psvh_cpu_temp;
 
             // CPU
             if (hud_ctx.metric_val_labels[METRIC_CPU]) {
-                snprintf(buf, sizeof(buf), "%d°C", cpu_temp);
-                set_value_leveled(METRIC_CPU, label_class, hud_ctx.metric_val_labels[METRIC_CPU],
-                                  buf, (float)cpu_temp, true);
+                if (cpu_temp) snprintf(buf, sizeof(buf), "%d°C", cpu_temp);
+                else strcpy(buf, "--°C");
+                set_value(hud_ctx, METRIC_CPU, label_class, buf, cpu_temp ? cpu_temp : -1);
             }
 
             // CPU Load %
             if (hud_ctx.metric_val_labels[METRIC_CPU_LOAD]) {
                 float load = sample_cpu_load();
                 snprintf(buf, sizeof(buf), "%.0f%%", load);
-                set_value_leveled(METRIC_CPU_LOAD, label_class, hud_ctx.metric_val_labels[METRIC_CPU_LOAD],
-                                  buf, load, false);
+                set_value(hud_ctx, METRIC_CPU_LOAD, label_class, buf, load);
             }
 
             // CPU Clock (CCLK)
@@ -1449,18 +1087,15 @@ static void* payload_thread_main(void* arg) {
                 } else {
                     snprintf(buf, sizeof(buf), "-- MHz");
                 }
-                Set_Property(label_class, hud_ctx.metric_val_labels[METRIC_CPU_CLK], "Text", mono_string_new(Root_Domain, buf));
+                set_value(hud_ctx, METRIC_CPU_CLK, label_class, buf);
             }
 
             // GPU
             if (hud_ctx.metric_val_labels[METRIC_GPU]) {
-                int gpu_temp = 0;
-                if (sceKernelGetSocSensorTemperature) {
-                    sceKernelGetSocSensorTemperature(0, &gpu_temp);
-                }
-                snprintf(buf, sizeof(buf), "%d°C", gpu_temp);
-                set_value_leveled(METRIC_GPU, label_class, hud_ctx.metric_val_labels[METRIC_GPU],
-                                  buf, (float)gpu_temp, true);
+                int gpu_temp = g_psvh_soc_temp;
+                if (gpu_temp) snprintf(buf, sizeof(buf), "%d°C", gpu_temp);
+                else strcpy(buf, "--°C");
+                set_value(hud_ctx, METRIC_GPU, label_class, buf, gpu_temp ? gpu_temp : -1);
             }
 
             // GPU Clock (GCLK)
@@ -1477,7 +1112,7 @@ static void* payload_thread_main(void* arg) {
                 } else {
                     snprintf(buf, sizeof(buf), "-- MHz");
                 }
-                Set_Property(label_class, hud_ctx.metric_val_labels[METRIC_GPU_CLK], "Text", mono_string_new(Root_Domain, buf));
+                set_value(hud_ctx, METRIC_GPU_CLK, label_class, buf);
             }
 
             // RAM
@@ -1489,7 +1124,7 @@ static void* payload_thread_main(void* arg) {
                 } else {
                     snprintf(buf, sizeof(buf), "N/A");
                 }
-                Set_Property(label_class, hud_ctx.metric_val_labels[METRIC_RAM], "Text", mono_string_new(Root_Domain, buf));
+                set_value(hud_ctx, METRIC_RAM, label_class, buf);
             }
 
             // VRAM
@@ -1500,7 +1135,7 @@ static void* payload_thread_main(void* arg) {
                 } else {
                     snprintf(buf, sizeof(buf), "N/A");
                 }
-                Set_Property(label_class, hud_ctx.metric_val_labels[METRIC_VRAM], "Text", mono_string_new(Root_Domain, buf));
+                set_value(hud_ctx, METRIC_VRAM, label_class, buf);
             }
 
             // SSD (M.2 NVMe Temp via SoC Sensor 2)
@@ -1511,18 +1146,17 @@ static void* payload_thread_main(void* arg) {
                     ssd_temp >= 20 && ssd_temp <= 130) {
                     snprintf(buf, sizeof(buf), "%d°C", ssd_temp);
                 } else {
-                    snprintf(buf, sizeof(buf), "N/A");
+                    ssd_temp = -1;
+                    strcpy(buf, "--°C");
                 }
-                /* "N/A" thi coi nhu 0 -> mau muc thap, khong bao dong hao. */
-                set_value_leveled(METRIC_SSD, label_class, hud_ctx.metric_val_labels[METRIC_SSD],
-                                  buf, (float)ssd_temp, true);
+                set_value(hud_ctx, METRIC_SSD, label_class, buf, ssd_temp);
             }
 
-            // FAN
             if (hud_ctx.metric_val_labels[METRIC_FAN]) {
-                int fan_pct = g_psvh_fan_pct < 0 ? 0 : g_psvh_fan_pct;
-                snprintf(buf, sizeof(buf), "%d%%", fan_pct);
-                Set_Property(label_class, hud_ctx.metric_val_labels[METRIC_FAN], "Text", mono_string_new(Root_Domain, buf));
+                const int pct = g_psvh_fan_pct;
+                if (pct >= 0) snprintf(buf, sizeof(buf), "%d%%", pct);
+                else strcpy(buf, "--%");
+                set_value(hud_ctx, METRIC_FAN, label_class, buf);
             }
 
             // POWER (SoC Power in Watts)
@@ -1548,7 +1182,7 @@ static void* payload_thread_main(void* arg) {
                 } else {
                     snprintf(buf, sizeof(buf), "-- W");
                 }
-                Set_Property(label_class, hud_ctx.metric_val_labels[METRIC_POWER], "Text", mono_string_new(Root_Domain, buf));
+                set_value(hud_ctx, METRIC_POWER, label_class, buf);
             }
 
             // IP
@@ -1558,7 +1192,7 @@ static void* payload_thread_main(void* arg) {
                 } else {
                     snprintf(buf, sizeof(buf), "Offline");
                 }
-                Set_Property(label_class, hud_ctx.metric_val_labels[METRIC_IP], "Text", mono_string_new(Root_Domain, buf));
+                set_value(hud_ctx, METRIC_IP, label_class, buf);
             }
         }
 
@@ -1569,21 +1203,41 @@ static void* payload_thread_main(void* arg) {
                              label_class,
                              attached_to_game ? root_widget : nullptr);
 
-        /* PSVIETHOA Thuyet Minh & Dich Game: QR khoi dong, phu de Tieng Viet tren TV,
+        /* PSVIETHOA Thuyet Minh & Dich Game: the ket noi, phu de Tieng Viet tren TV,
          * khung vung debug va trinh chinh vung tren TV. */
         bool tm_open = psvh_tm_overlay_tick(Root_Domain, widget_class, panel_class, label_class,
                              attached_to_game ? root_widget : nullptr, menu_open,
                              live_ip, web_server_get_port(), attached_to_game);
 
-        /* Khoa tay cam vao SceShellUI khi menu hoac trinh chinh vung dang mo
-         * de D-pad / X / O khong di chuyen nhan vat trong game. */
+        // Keep the menu and region editor readable even after a live rebuild.
+        bool hide = menu_open || tm_open;
+        if (hud_ctx.hud_root && hud_ctx.hidden != hide) {
+            psvh_ui_later([hud = hud_ctx.hud_root, panel_class, hide] {
+                Set_Property(panel_class, hud, "X", hide ? -4000.0f : 0.0f);
+            });
+            hud_ctx.hidden = hide;
+        }
         psvh_pad_set_game_block(menu_open || tm_open);
 
         /* Adaptive cadence: ~31 FPS (32ms) when Menu/Editor is open for instant DualSense
          * response, and 12.5 Hz (80ms) during normal gameplay for near-zero CPU overhead. */
         const int step_ms = (menu_open || tm_open) ? 32 : 80;
-        metric_accum_ms += step_ms;
-        usleep((unsigned)(step_ms * 1000));
+        psvh_ui_flush(); // everything drawn in this pass lands in one frame
+        if (menu_open && psvh_cheat_menu_animating()) {
+            /* Each half waits for the next UI frame, so motion follows the display. */
+            usleep(6000);
+            psvh_cheat_menu_animate(panel_class);
+            usleep(6000);
+        } else {
+            const int spent = (int)((sample_clock(4) - last_pass) / 1000000);
+            usleep((unsigned)(spent < step_ms - 4 ? step_ms - spent : 4) * 1000);
+        }
+        const uint64_t pass = sample_clock(4);
+        const int pass_ms = pass > last_pass && pass - last_pass < 5000000000ULL
+            ? (int)((pass - last_pass) / 1000000) : step_ms;
+        last_pass = pass;
+        metric_accum_ms += pass_ms;
+        fps_accum_ms += pass_ms;
     }
 
     return nullptr;
